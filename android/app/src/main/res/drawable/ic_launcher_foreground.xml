@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Thin triangulation struts inside safe zone (20..88) -->
+    <path
+        android:strokeColor="#64748B"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M48,22 L23,53 M23,53 L30,83 M30,83 L71,82 M71,82 L87,62 M71,82 L70,29 M23,53 L70,29 M23,53 L71,82" />
+
+    <!-- Bold asymmetric polygon -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.2"
+        android:strokeLineJoin="round"
+        android:pathData="M48,22 L70,29 L87,62 L30,83 Z" />
+
+    <!-- Top laser node halo + red dot -->
+    <path
+        android:fillColor="#33EF4444"
+        android:pathData="M48,22 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M48,22 m-3.4,0 a3.4,3.4 0 1,0 6.8,0 a3.4,3.4 0 1,0 -6.8,0" />
+
+    <!-- Polygon vertices -->
+    <path android:fillColor="#F8FAFC" android:pathData="M70,29 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+    <path android:fillColor="#38BDF8" android:pathData="M87,62 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+    <path android:fillColor="#F8FAFC" android:pathData="M30,83 m-3.4,0 a3.4,3.4 0 1,0 6.8,0 a3.4,3.4 0 1,0 -6.8,0" />
+    <path android:fillColor="#94A3B8" android:pathData="M23,53 m-2.5,0 a2.5,2.5 0 1,0 5.0,0 a2.5,2.5 0 1,0 -5.0,0" />
+    <path android:fillColor="#94A3B8" android:pathData="M71,82 m-2.5,0 a2.5,2.5 0 1,0 5.0,0 a2.5,2.5 0 1,0 -5.0,0" />
+
+    <!-- Geometric Letter 'S' -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M46.5,47 C46.5,44.2 43.8,43 40.8,43 C37.8,43 35.8,44.6 35.8,47 C35.8,49.5 38.2,50.5 41.2,51.2 C44.5,52 47,53.2 47,56.2 C47,59 44.3,61 40.8,61 C37.4,61 35.3,59.4 35,56.8" />
+
+    <!-- Geometric Letter 'I' -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M52.5,43.5 L52.5,60.5" />
+
+    <!-- Geometric Letter 'n' -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M58,49 L58,60.5 M58,53 C58,49.5 60.5,48.5 63.2,48.5 C66,48.5 67.5,50.2 67.5,53.5 L67.5,60.5" />
+
+    <!-- Signature Laser Red Dot '.' -->
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M74.2,58.8 m-3.0,0 a3.0,3.0 0 1,0 6.0,0 a3.0,3.0 0 1,0 -6.0,0" />
+</vector>
