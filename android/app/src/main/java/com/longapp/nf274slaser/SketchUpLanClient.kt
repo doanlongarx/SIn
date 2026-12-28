@@ -2,6 +2,7 @@ package com.longapp.nf274slaser
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -102,15 +103,52 @@ object SketchUpLanClient {
         postJson(hostPort, "/api/import_plan", payload) != null
     }
 
-    suspend fun backupPlanToPcDrive(hostPort: String, project: FloorPlanProject): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
-        val resp = postJson(hostPort, "/api/backup_plan", project.toJson())
+    suspend fun backupPlanToPcDrive(hostPort: String, project: FloorPlanProject, projectLocked: Boolean = false): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
+        val resp = postJson(hostPort, "/api/backup_plan", project.toJson(projectLocked))
         if (resp == null) return@withContext Pair(false, false)
         val saved = resp.optJSONObject("saved")
         val hasDrive = !saved?.optString("gdrive", "").isNullOrBlank()
         Pair(true, hasDrive)
     }
 
-    private fun postJson(hostPort: String, path: String, payload: JSONObject): JSONObject? {
+    /** True bidirectional sync between Android & SketchUp PC (merges projects, drawings, lock states, tombstones). */
+    suspend fun syncWorkspaceWithPc(
+        hostPort: String,
+        projects: List<SurveyProject>,
+        drawings: List<FloorPlanProject>,
+        deletedProjects: Map<String, Long>,
+        deletedDrawings: Map<String, Long>
+    ): WorkspaceSnapshot? = withContext(Dispatchers.IO) {
+        val lockMap = projects.associate { it.id to it.locked }
+        val payload = JSONObject().apply {
+            put("projects", JSONArray().apply { projects.forEach { put(it.toJson()) } })
+            put("drawings", JSONArray().apply { drawings.forEach { put(it.toJson(lockMap[it.projectId] == true)) } })
+            put("deletedProjects", JSONObject().apply { deletedProjects.forEach { (k, v) -> put(k, v) } })
+            put("deletedDrawings", JSONObject().apply { deletedDrawings.forEach { (k, v) -> put(k, v) } })
+        }
+        val resp = postJson(hostPort, "/api/projects/sync", payload, timeoutMs = 8000) ?: return@withContext null
+        if (!resp.optBoolean("ok", false)) return@withContext null
+
+        val outProjects = mutableListOf<SurveyProject>()
+        resp.optJSONArray("projects")?.let { arr ->
+            for (i in 0 until arr.length()) outProjects.add(SurveyProject.fromJson(arr.getJSONObject(i)))
+        }
+        val outDrawings = mutableListOf<FloorPlanProject>()
+        resp.optJSONArray("drawings")?.let { arr ->
+            for (i in 0 until arr.length()) outDrawings.add(FloorPlanProject.fromJson(arr.getJSONObject(i)))
+        }
+        val outDelP = LinkedHashMap<String, Long>()
+        resp.optJSONObject("deletedProjects")?.let { obj ->
+            obj.keys().forEach { k -> outDelP[k] = obj.optLong(k, 0L) }
+        }
+        val outDelD = LinkedHashMap<String, Long>()
+        resp.optJSONObject("deletedDrawings")?.let { obj ->
+            obj.keys().forEach { k -> outDelD[k] = obj.optLong(k, 0L) }
+        }
+        WorkspaceSnapshot(outProjects, outDrawings, outDelP, outDelD)
+    }
+
+    private fun postJson(hostPort: String, path: String, payload: JSONObject, timeoutMs: Int = 4000): JSONObject? {
         return try {
             val base = normalizeBaseUrl(hostPort)
             val body = payload.toString().toByteArray(Charsets.UTF_8)
@@ -118,7 +156,7 @@ object SketchUpLanClient {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 3000
-                readTimeout = 4000
+                readTimeout = timeoutMs
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
             conn.outputStream.use { it.write(body) }

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -34,6 +36,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -42,6 +45,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -74,7 +78,10 @@ class MainActivity : ComponentActivity() {
     private var autoSyncJob: Job? = null
 
     private val themeModeState = mutableStateOf(SInThemeMode.LIGHT)
+    private val surveyProjectsState = mutableStateListOf<SurveyProject>()
     private val projectsState = mutableStateListOf<FloorPlanProject>()
+    private val deletedProjectsMap = LinkedHashMap<String, Long>()
+    private val deletedDrawingsMap = LinkedHashMap<String, Long>()
     private val activeProjectIdState = mutableStateOf("")
     private val selectedWallIdState = mutableStateOf<String?>(null)
     private val selectedBeamIdState = mutableStateOf<String?>(null)
@@ -150,6 +157,16 @@ class MainActivity : ComponentActivity() {
     private fun activeProject(): FloorPlanProject =
         projectsState.find { it.id == activeProjectIdState.value } ?: projectsState.first()
 
+    private fun activeSurveyProject(): SurveyProject {
+        val cur = activeProject()
+        return surveyProjectsState.find { it.id == cur.projectId }
+            ?: surveyProjectsState.firstOrNull()
+            ?: SurveyProject(id = DEFAULT_SURVEY_PROJECT_ID, name = DEFAULT_SURVEY_PROJECT_NAME)
+    }
+
+    private fun isParentProjectLocked(projectId: String): Boolean =
+        surveyProjectsState.find { it.id == projectId }?.locked == true
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -169,11 +186,18 @@ class MainActivity : ComponentActivity() {
 
         themeModeState.value = SInThemeMode.fromKey(prefs.getString("theme_mode", "light"))
 
-        val loaded = repo.loadAll()
+        val ws = repo.loadWorkspace()
+        surveyProjectsState.clear()
+        surveyProjectsState.addAll(ws.projects)
         projectsState.clear()
-        projectsState.addAll(loaded)
-        activeProjectIdState.value = prefs.getString("active_project_id", loaded.first().id)
-            ?.takeIf { id -> loaded.any { it.id == id } } ?: loaded.first().id
+        projectsState.addAll(ws.drawings)
+        deletedProjectsMap.clear()
+        deletedProjectsMap.putAll(ws.deletedProjects)
+        deletedDrawingsMap.clear()
+        deletedDrawingsMap.putAll(ws.deletedDrawings)
+
+        activeProjectIdState.value = prefs.getString("active_project_id", ws.drawings.first().id)
+            ?.takeIf { id -> ws.drawings.any { it.id == id } } ?: ws.drawings.first().id
         canvasModeState.value = if (activeProject().walls.isEmpty()) CanvasInteractionMode.SKETCH else CanvasInteractionMode.ASSIGN
 
         pcHostState.value = prefs.getString("pc_host", "") ?: ""
@@ -193,9 +217,16 @@ class MainActivity : ComponentActivity() {
         githubRepoState.value = prefs.getString("github_repo", GitHubUpdater.DEFAULT_REPO) ?: GitHubUpdater.DEFAULT_REPO
         googleAccountState.value = driveSync.loadAccountState()
 
-        // Silent background GitHub update check + Drive file list load on startup
+        // Silent background PC workspace sync + Drive file list + GitHub update check on startup
         mainScope.launch {
-            delay(1500L)
+            delay(1000L)
+            if (pcHostState.value.isNotBlank()) {
+                val (ok, msg) = SketchUpLanClient.pingPc(pcHostState.value.trim())
+                pcOnlineState.value = ok
+                pcStatusState.value = msg
+                if (ok) syncWorkspaceWithPc(silent = true)
+            }
+            delay(500L)
             if (googleAccountState.value.signedIn) {
                 val files = driveSync.listDriveProjects()
                 if (files.isNotEmpty()) {
@@ -237,10 +268,13 @@ class MainActivity : ComponentActivity() {
 
             val palette = paletteFor(themeModeState.value)
             val project = activeProject()
+            val curSurveyProj = activeSurveyProject()
 
             SInAppRoot(
                 palette = palette,
                 project = project,
+                activeSurveyProject = curSurveyProj,
+                surveyProjects = surveyProjectsState,
                 allProjects = projectsState,
                 selectedWallId = selectedWallIdState.value,
                 selectedBeamId = selectedBeamIdState.value,
@@ -391,24 +425,17 @@ class MainActivity : ComponentActivity() {
                     selectedBeamIdState.value = null
                     laserTargetState.value = LaserTarget.NewWall
                     prefs.edit().putString("active_project_id", id).apply()
+                    fitTriggerState.value = fitTriggerState.value + 1
                 },
-                onCreateProject = { name ->
-                    val np = FloorPlanProject(name = name.ifBlank { "Mặt bằng ${projectsState.size + 1}" })
-                    repo.save(np)
-                    projectsState.add(0, np)
-                    activeProjectIdState.value = np.id
-                    selectedWallIdState.value = null
-                    selectedBeamIdState.value = null
-                    prefs.edit().putString("active_project_id", np.id).apply()
-                    scheduleContinuousBackup(np)
-                },
-                onDeleteProject = { id ->
-                    if (projectsState.size > 1) {
-                        repo.delete(id)
-                        projectsState.removeAll { it.id == id }
-                        if (activeProjectIdState.value == id) activeProjectIdState.value = projectsState.first().id
-                    }
-                },
+                onCreateSurveyProject = { name -> createSurveyProject(name) },
+                onRenameSurveyProject = { id, name -> renameSurveyProject(id, name) },
+                onToggleSurveyProjectLock = { id -> toggleSurveyProjectLock(id) },
+                onDeleteSurveyProject = { id -> deleteSurveyProject(id) },
+                onCreateDrawingInProject = { projId, name -> createDrawingInProject(projId, name) },
+                onToggleDrawingLock = { drawId -> toggleDrawingLock(drawId) },
+                onDeleteDrawing = { drawId -> deleteDrawing(drawId) },
+                onSyncWorkspaceWithPc = { syncWorkspaceWithPc(silent = false) },
+                onTriggerFit = { fitTriggerState.value = fitTriggerState.value + 1 },
                 onScanBle = { ensureBlePermissionsThen { bleClient.startScan() } },
                 onToggleShowAllBle = { bleClient.setShowAllBle(!showAllBle) },
                 onOpenBleAppSettings = { openAppSettings() },
@@ -542,18 +569,257 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mutateActiveProject(updated: FloorPlanProject) {
-        val p = updated.copy(updatedAt = System.currentTimeMillis())
+        val parentProj = surveyProjectsState.find { it.id == updated.projectId }
+        val p = updated.copy(
+            projectName = parentProj?.name ?: updated.projectName,
+            updatedAt = System.currentTimeMillis()
+        )
         val idx = projectsState.indexOfFirst { it.id == p.id }
         if (idx >= 0) projectsState[idx] = p else projectsState.add(0, p)
-        repo.save(p)
+        if (parentProj != null) {
+            val pIdx = surveyProjectsState.indexOfFirst { it.id == parentProj.id }
+            if (pIdx >= 0) surveyProjectsState[pIdx] = parentProj.copy(updatedAt = p.updatedAt)
+        }
+        repo.save(p, parentProj?.locked == true)
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
         scheduleContinuousBackup(p)
+    }
+
+    private fun createSurveyProject(rawName: String) {
+        val cleanName = rawName.trim().ifBlank { "Dự án ${surveyProjectsState.size + 1}" }
+        val now = System.currentTimeMillis()
+        val sp = SurveyProject(name = cleanName, locked = false, createdAt = now, updatedAt = now)
+        deletedProjectsMap.remove(sp.id)
+        surveyProjectsState.add(0, sp)
+        val firstDrawing = FloorPlanProject(
+            projectId = sp.id,
+            projectName = sp.name,
+            name = "Mặt bằng 1",
+            ceilingHeightMm = 3000,
+            updatedAt = now
+        )
+        projectsState.add(0, firstDrawing)
+        activeProjectIdState.value = firstDrawing.id
+        selectedWallIdState.value = null
+        selectedBeamIdState.value = null
+        canvasModeState.value = CanvasInteractionMode.SKETCH
+        prefs.edit().putString("active_project_id", firstDrawing.id).apply()
+        repo.save(firstDrawing, projectLocked = false)
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        toastState.value = "ĐÃ TẠO DỰ ÁN: ${sp.name}"
+        scheduleContinuousBackup(firstDrawing)
+    }
+
+    private fun renameSurveyProject(projId: String, rawName: String) {
+        val cleanName = rawName.trim()
+        if (cleanName.isBlank()) return
+        val now = System.currentTimeMillis()
+        val idx = surveyProjectsState.indexOfFirst { it.id == projId }
+        if (idx < 0) return
+        val updatedProj = surveyProjectsState[idx].copy(name = cleanName, updatedAt = now)
+        surveyProjectsState[idx] = updatedProj
+        for (i in projectsState.indices) {
+            if (projectsState[i].projectId == projId) {
+                val updatedDraw = projectsState[i].copy(projectName = cleanName, updatedAt = now)
+                projectsState[i] = updatedDraw
+                repo.save(updatedDraw, updatedProj.locked)
+            }
+        }
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        toastState.value = "ĐÃ ĐỔI TÊN DỰ ÁN: $cleanName"
+        syncWorkspaceWithPc(silent = true)
+    }
+
+    private fun toggleSurveyProjectLock(projId: String) {
+        val idx = surveyProjectsState.indexOfFirst { it.id == projId }
+        if (idx < 0) return
+        val now = System.currentTimeMillis()
+        val toggled = surveyProjectsState[idx].copy(locked = !surveyProjectsState[idx].locked, updatedAt = now)
+        surveyProjectsState[idx] = toggled
+        for (i in projectsState.indices) {
+            if (projectsState[i].projectId == projId) {
+                repo.save(projectsState[i], toggled.locked)
+            }
+        }
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        toastState.value = if (toggled.locked) "🔒 ĐÃ KHÓA DỰ ÁN '${toggled.name}' (CHỐNG XÓA)"
+        else "🔓 ĐÃ MỞ KHÓA DỰ ÁN '${toggled.name}'"
+        syncWorkspaceWithPc(silent = true)
+    }
+
+    private fun deleteSurveyProject(projId: String) {
+        val proj = surveyProjectsState.find { it.id == projId } ?: return
+        if (proj.locked) {
+            toastState.value = "🔒 DỰ ÁN '${proj.name}' ĐANG KHÓA — MỞ KHÓA TRƯỚC KHI XÓA!"
+            return
+        }
+        val children = projectsState.filter { it.projectId == projId }
+        if (children.any { it.locked }) {
+            toastState.value = "🔒 CÓ BẢN VẼ ĐANG KHÓA TRONG '${proj.name}' — MỞ KHÓA TRƯỚC!"
+            return
+        }
+        if (surveyProjectsState.size <= 1) {
+            toastState.value = "CẦN GIỮ LẠI ÍT NHẤT 1 DỰ ÁN"
+            return
+        }
+        val now = System.currentTimeMillis()
+        children.forEach { d ->
+            repo.delete(d.id)
+            deletedDrawingsMap[d.id] = now
+        }
+        deletedProjectsMap[projId] = now
+        projectsState.removeAll { it.projectId == projId }
+        surveyProjectsState.removeAll { it.id == projId }
+
+        if (projectsState.isEmpty()) {
+            val fallbackProj = surveyProjectsState.first()
+            val fallbackDraw = FloorPlanProject(
+                projectId = fallbackProj.id,
+                projectName = fallbackProj.name,
+                name = "Mặt bằng 1"
+            )
+            projectsState.add(fallbackDraw)
+            repo.save(fallbackDraw, fallbackProj.locked)
+        }
+        if (projectsState.none { it.id == activeProjectIdState.value }) {
+            activeProjectIdState.value = projectsState.first().id
+            selectedWallIdState.value = null
+            selectedBeamIdState.value = null
+            prefs.edit().putString("active_project_id", activeProjectIdState.value).apply()
+        }
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        toastState.value = "ĐÃ XÓA DỰ ÁN '${proj.name}'"
+        syncWorkspaceWithPc(silent = true)
+    }
+
+    private fun createDrawingInProject(projId: String, rawName: String) {
+        val parent = surveyProjectsState.find { it.id == projId } ?: activeSurveyProject()
+        val siblings = projectsState.count { it.projectId == parent.id }
+        val cleanName = rawName.trim().ifBlank { "Mặt bằng ${siblings + 1}" }
+        val now = System.currentTimeMillis()
+        val np = FloorPlanProject(
+            projectId = parent.id,
+            projectName = parent.name,
+            name = cleanName,
+            ceilingHeightMm = 3000,
+            updatedAt = now
+        )
+        deletedDrawingsMap.remove(np.id)
+        repo.save(np, parent.locked)
+        projectsState.add(0, np)
+        val pIdx = surveyProjectsState.indexOfFirst { it.id == parent.id }
+        if (pIdx >= 0) surveyProjectsState[pIdx] = parent.copy(updatedAt = now)
+        activeProjectIdState.value = np.id
+        selectedWallIdState.value = null
+        selectedBeamIdState.value = null
+        canvasModeState.value = CanvasInteractionMode.SKETCH
+        prefs.edit().putString("active_project_id", np.id).apply()
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        fitTriggerState.value = fitTriggerState.value + 1
+        toastState.value = "BẢN VẼ MỚI: ${parent.name} › ${np.name}"
+        scheduleContinuousBackup(np)
+    }
+
+    private fun toggleDrawingLock(drawingId: String) {
+        val idx = projectsState.indexOfFirst { it.id == drawingId }
+        if (idx < 0) return
+        val cur = projectsState[idx]
+        val now = System.currentTimeMillis()
+        val toggled = cur.copy(locked = !cur.locked, updatedAt = now)
+        projectsState[idx] = toggled
+        repo.save(toggled, isParentProjectLocked(toggled.projectId))
+        toastState.value = if (toggled.locked) "🔒 ĐÃ KHÓA BẢN VẼ '${toggled.name}'"
+        else "🔓 ĐÃ MỞ KHÓA BẢN VẼ '${toggled.name}'"
+        syncWorkspaceWithPc(silent = true)
+    }
+
+    private fun deleteDrawing(drawingId: String) {
+        val d = projectsState.find { it.id == drawingId } ?: return
+        val parent = surveyProjectsState.find { it.id == d.projectId }
+        if (parent?.locked == true) {
+            toastState.value = "🔒 DỰ ÁN '${parent.name}' ĐANG KHÓA — KHÔNG THỂ XÓA BẢN VẼ!"
+            return
+        }
+        if (d.locked) {
+            toastState.value = "🔒 BẢN VẼ '${d.name}' ĐANG KHÓA — MỞ KHÓA TRƯỚC KHI XÓA!"
+            return
+        }
+        if (projectsState.size <= 1) {
+            toastState.value = "CẦN GIỮ LẠI ÍT NHẤT 1 BẢN VẼ"
+            return
+        }
+        repo.delete(drawingId)
+        deletedDrawingsMap[drawingId] = System.currentTimeMillis()
+        projectsState.removeAll { it.id == drawingId }
+        if (activeProjectIdState.value == drawingId) {
+            val nextInProj = projectsState.firstOrNull { it.projectId == d.projectId } ?: projectsState.first()
+            activeProjectIdState.value = nextInProj.id
+            selectedWallIdState.value = null
+            selectedBeamIdState.value = null
+            prefs.edit().putString("active_project_id", nextInProj.id).apply()
+        }
+        repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+        toastState.value = "ĐÃ XÓA BẢN VẼ '${d.name}'"
+        syncWorkspaceWithPc(silent = true)
+    }
+
+    private fun syncWorkspaceWithPc(silent: Boolean = false) {
+        val host = pcHostState.value.trim()
+        if (host.isEmpty()) {
+            if (!silent) toastState.value = "VÀO TAB B1 BẤM [TÌM PC] ĐỂ KẾT NỐI SKETCHUP PC"
+            return
+        }
+        mainScope.launch {
+            if (!silent) cloudStatusState.value = "SYNC PC..."
+            val merged = SketchUpLanClient.syncWorkspaceWithPc(
+                hostPort = host,
+                projects = surveyProjectsState.toList(),
+                drawings = projectsState.toList(),
+                deletedProjects = deletedProjectsMap.toMap(),
+                deletedDrawings = deletedDrawingsMap.toMap()
+            )
+            if (merged != null && merged.projects.isNotEmpty()) {
+                val safeDrawings = if (merged.drawings.isNotEmpty()) merged.drawings else listOf(
+                    FloorPlanProject(
+                        projectId = merged.projects.first().id,
+                        projectName = merged.projects.first().name,
+                        name = "Mặt bằng 1"
+                    )
+                )
+                val safeSnap = merged.copy(drawings = safeDrawings)
+                repo.replaceWorkspace(safeSnap)
+                surveyProjectsState.clear()
+                surveyProjectsState.addAll(safeSnap.projects)
+                projectsState.clear()
+                projectsState.addAll(safeSnap.drawings)
+                deletedProjectsMap.clear()
+                deletedProjectsMap.putAll(safeSnap.deletedProjects)
+                deletedDrawingsMap.clear()
+                deletedDrawingsMap.putAll(safeSnap.deletedDrawings)
+
+                if (projectsState.none { it.id == activeProjectIdState.value }) {
+                    activeProjectIdState.value = projectsState.first().id
+                    selectedWallIdState.value = null
+                    selectedBeamIdState.value = null
+                    prefs.edit().putString("active_project_id", activeProjectIdState.value).apply()
+                }
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                pcOnlineState.value = true
+                cloudStatusState.value = "PC SYNC OK · $ts"
+                if (!silent) {
+                    toastState.value = "ĐỒNG BỘ OK: ${safeSnap.projects.size} DỰ ÁN · ${safeSnap.drawings.size} BẢN VẼ"
+                }
+            } else if (!silent) {
+                toastState.value = "KHÔNG ĐỒNG BỘ ĐƯỢC PC ($host)"
+            }
+        }
     }
 
     private fun scheduleContinuousBackup(project: FloorPlanProject) {
         cloudStatusState.value = "SYNCING..."
         autoSyncJob?.cancel()
         autoSyncJob = mainScope.launch {
-            delay(2200L)
+            delay(2000L)
             syncNowToDrive(activeProject(), silent = true)
         }
     }
@@ -561,27 +827,59 @@ class MainActivity : ComponentActivity() {
     private fun syncNowToDrive(project: FloorPlanProject, silent: Boolean = false) {
         mainScope.launch {
             val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            val projLocked = isParentProjectLocked(project.projectId)
+            val host = pcHostState.value.trim()
+            var pcSynced = false
+            if (host.isNotBlank()) {
+                val merged = SketchUpLanClient.syncWorkspaceWithPc(
+                    hostPort = host,
+                    projects = surveyProjectsState.toList(),
+                    drawings = projectsState.toList(),
+                    deletedProjects = deletedProjectsMap.toMap(),
+                    deletedDrawings = deletedDrawingsMap.toMap()
+                )
+                if (merged != null && merged.projects.isNotEmpty()) {
+                    pcSynced = true
+                    pcOnlineState.value = true
+                    val safeDrawings = if (merged.drawings.isNotEmpty()) merged.drawings else projectsState.toList()
+                    val safeSnap = merged.copy(drawings = safeDrawings)
+                    repo.replaceWorkspace(safeSnap)
+                    surveyProjectsState.clear()
+                    surveyProjectsState.addAll(safeSnap.projects)
+                    projectsState.clear()
+                    projectsState.addAll(safeSnap.drawings)
+                    deletedProjectsMap.clear()
+                    deletedProjectsMap.putAll(safeSnap.deletedProjects)
+                    deletedDrawingsMap.clear()
+                    deletedDrawingsMap.putAll(safeSnap.deletedDrawings)
+                }
+            }
+
             val acc = googleAccountState.value
             if (acc.signedIn && acc.autoSyncEnabled) {
                 cloudStatusState.value = "UPLOADING DRIVE..."
-                val (ok, fileId, msg) = driveSync.syncProjectToDrive(project)
+                val (ok, fileId, msg) = driveSync.syncProjectToDrive(project, projLocked)
                 if (ok) {
                     if (fileId.isNotBlank() && fileId != project.driveFileId) {
                         val updated = project.copy(driveFileId = fileId)
                         val idx = projectsState.indexOfFirst { it.id == updated.id }
                         if (idx >= 0) projectsState[idx] = updated
-                        repo.save(updated)
+                        repo.save(updated, projLocked)
                     }
-                    cloudStatusState.value = "DRIVE OK · $ts"
-                    if (!silent) toastState.value = "DRIVE SAVED: ${project.name}"
+                    cloudStatusState.value = if (pcSynced) "PC+DRIVE OK · $ts" else "DRIVE OK · $ts"
+                    if (!silent) toastState.value = "DRIVE SAVED: ${project.projectName} › ${project.name}"
                     return@launch
                 } else if (!silent) {
                     toastState.value = msg
                 }
             }
-            val host = pcHostState.value.trim()
+            if (pcSynced) {
+                cloudStatusState.value = "PC SYNC OK · $ts"
+                if (!silent) toastState.value = "PC SYNC OK · $ts"
+                return@launch
+            }
             if (host.isNotBlank()) {
-                val (ok, onGdrive) = SketchUpLanClient.backupPlanToPcDrive(host, project)
+                val (ok, onGdrive) = SketchUpLanClient.backupPlanToPcDrive(host, project, projLocked)
                 if (ok) {
                     cloudStatusState.value = if (onGdrive) "PC DRIVE OK · $ts" else "PC SAVED · $ts"
                     if (!silent) toastState.value = cloudStatusState.value
@@ -915,6 +1213,7 @@ class MainActivity : ComponentActivity() {
                 pcOnlineState.value = ok
                 pcStatusState.value = msg
                 toastState.value = "FOUND PC: $hp"
+                if (ok) syncWorkspaceWithPc(silent = true)
             } else {
                 pcOnlineState.value = false
                 pcStatusState.value = "KHÔNG TÌM THẤY — MỞ PLUGIN SIn TRONG SKETCHUP"
@@ -929,6 +1228,7 @@ class MainActivity : ComponentActivity() {
             val (ok, msg) = SketchUpLanClient.pingPc(hp)
             pcOnlineState.value = ok
             pcStatusState.value = msg
+            if (ok) syncWorkspaceWithPc(silent = true)
         }
     }
 
@@ -1007,11 +1307,26 @@ class MainActivity : ComponentActivity() {
         mainScope.launch {
             val loaded = driveSync.downloadDriveProject(fileId)
             if (loaded != null) {
-                repo.save(loaded)
+                if (surveyProjectsState.none { it.id == loaded.projectId }) {
+                    val np = SurveyProject(
+                        id = loaded.projectId,
+                        name = loaded.projectName.ifBlank { DEFAULT_SURVEY_PROJECT_NAME },
+                        locked = false,
+                        createdAt = loaded.updatedAt,
+                        updatedAt = loaded.updatedAt
+                    )
+                    surveyProjectsState.add(0, np)
+                    deletedProjectsMap.remove(np.id)
+                }
+                deletedDrawingsMap.remove(loaded.id)
+                repo.save(loaded, isParentProjectLocked(loaded.projectId))
                 val idx = projectsState.indexOfFirst { it.id == loaded.id }
                 if (idx >= 0) projectsState[idx] = loaded else projectsState.add(0, loaded)
                 activeProjectIdState.value = loaded.id
-                toastState.value = "RESTORED: ${loaded.name}"
+                repo.saveIndex(surveyProjectsState.toList(), deletedProjectsMap, deletedDrawingsMap)
+                fitTriggerState.value = fitTriggerState.value + 1
+                toastState.value = "RESTORED: ${loaded.projectName} › ${loaded.name}"
+                syncWorkspaceWithPc(silent = true)
             } else {
                 toastState.value = "ERR DOWNLOAD DRIVE"
             }
@@ -1057,8 +1372,8 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun SInWireLogo(p: SInPalette, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.size(26.dp)) {
+private fun SInWireLogo(p: SInPalette, modifier: Modifier = Modifier, sizeDp: Dp = 22.dp) {
+    Canvas(modifier = modifier.size(sizeDp)) {
         val w = size.width; val h = size.height
         fun pt(x: Float, y: Float) = Offset(x * w / 100f, y * h / 100f)
         val struts = listOf(
@@ -1074,11 +1389,11 @@ private fun SInWireLogo(p: SInPalette, modifier: Modifier = Modifier) {
             lineTo(pt(24f, 86f).x, pt(24f, 86f).y)
             close()
         }
-        drawPath(poly, p.ink, style = Stroke(width = 3.0f, cap = StrokeCap.Butt))
-        drawCircle(p.laserAccent, radius = 4.2f, center = pt(45f, 12f))
-        drawCircle(p.ink, radius = 3.0f, center = pt(70f, 22f))
-        drawCircle(p.ink, radius = 3.0f, center = pt(90f, 60f))
-        drawCircle(p.ink, radius = 3.2f, center = pt(24f, 86f))
+        drawPath(poly, p.ink, style = Stroke(width = 2.8f, cap = StrokeCap.Butt))
+        drawCircle(p.laserAccent, radius = 3.8f, center = pt(45f, 12f))
+        drawCircle(p.ink, radius = 2.8f, center = pt(70f, 22f))
+        drawCircle(p.ink, radius = 2.8f, center = pt(90f, 60f))
+        drawCircle(p.ink, radius = 3.0f, center = pt(24f, 86f))
     }
 }
 
@@ -1086,6 +1401,8 @@ private fun SInWireLogo(p: SInPalette, modifier: Modifier = Modifier) {
 private fun SInAppRoot(
     palette: SInPalette,
     project: FloorPlanProject,
+    activeSurveyProject: SurveyProject,
+    surveyProjects: List<SurveyProject>,
     allProjects: List<FloorPlanProject>,
     selectedWallId: String?,
     selectedBeamId: String?,
@@ -1157,8 +1474,15 @@ private fun SInAppRoot(
     onAddBeam: () -> Unit,
     onMoveBeam: (String, Float, Float) -> Unit,
     onSwitchProject: (String) -> Unit,
-    onCreateProject: (String) -> Unit,
-    onDeleteProject: (String) -> Unit,
+    onCreateSurveyProject: (String) -> Unit,
+    onRenameSurveyProject: (String, String) -> Unit,
+    onToggleSurveyProjectLock: (String) -> Unit,
+    onDeleteSurveyProject: (String) -> Unit,
+    onCreateDrawingInProject: (String, String) -> Unit,
+    onToggleDrawingLock: (String) -> Unit,
+    onDeleteDrawing: (String) -> Unit,
+    onSyncWorkspaceWithPc: () -> Unit,
+    onTriggerFit: () -> Unit,
     onScanBle: () -> Unit,
     onToggleShowAllBle: () -> Unit,
     onOpenBleAppSettings: () -> Unit,
@@ -1200,6 +1524,17 @@ private fun SInAppRoot(
     var showExportDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showCtDialog by remember { mutableStateOf(false) }
+    var canvasFullscreen by remember { mutableStateOf(false) }
+
+    val cfg = LocalConfiguration.current
+    val isLandscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE || cfg.screenWidthDp > cfg.screenHeightDp + 80
+
+    LaunchedEffect(activeTab) {
+        if (activeTab != 0) canvasFullscreen = false
+    }
+    LaunchedEffect(isLandscape, canvasFullscreen) {
+        onTriggerFit()
+    }
 
     val view = LocalView.current
     SideEffect {
@@ -1243,6 +1578,8 @@ private fun SInAppRoot(
         }
     }
 
+    val isCurLocked = project.locked || activeSurveyProject.locked
+
     MaterialTheme(colorScheme = colorScheme) {
     Surface(modifier = Modifier.fillMaxSize(), color = palette.bg, contentColor = palette.ink) {
         Column(
@@ -1251,15 +1588,13 @@ private fun SInAppRoot(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // === SWISS MICROGRAPHICS MASTHEAD ===
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.bg)
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-            ) {
+            // === ULTRA-COMPACT SINGLE-ROW SWISS MASTHEAD (Maximizes Canvas Height!) ===
+            if (!(activeTab == 0 && canvasFullscreen)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.bg)
+                        .padding(horizontal = 8.dp, vertical = if (isLandscape) 3.dp else 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1267,80 +1602,61 @@ private fun SInAppRoot(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f).clickable { showRenameDialog = true }
                     ) {
-                        SInWireLogo(palette)
-                        Spacer(Modifier.width(7.dp))
-                        Text("SIn", color = palette.ink, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-                        Text(".", color = palette.laserAccent, fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
-                        Spacer(Modifier.width(8.dp))
+                        SInWireLogo(palette, sizeDp = 19.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("SIn", color = palette.ink, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                        Text(".", color = palette.laserAccent, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                        Spacer(Modifier.width(5.dp))
                         Text(
-                            "/ ${project.name}",
+                            "${if (isCurLocked) "🔒" else ""}${activeSurveyProject.name} › ${project.name}",
                             color = palette.inkMuted,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        SInThemeMode.values().forEach { m ->
-                            MicroIndexTag(
-                                text = m.shortTag,
-                                active = palette.mode == m,
-                                p = palette
-                            ) { onThemeChange(m) }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(5.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            if (bleConnected) "[x] BLE" else "[ ] BLE",
-                            color = if (bleConnected) palette.ink else palette.inkMuted,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.clickable { activeTab = 1 }
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        MicroCompactTag(
+                            text = if (bleConnected) "[x]BLE" else "[ ]BLE",
+                            active = bleConnected,
+                            p = palette
+                        ) { activeTab = 1 }
                         if (bleConnected) {
                             val bTxt = when (basisMode) {
                                 "rear" -> "ĐUÔI⇥"
                                 "front" -> "⇤ĐẦU"
-                                else -> "MỐC:?"
+                                else -> "MỐC"
                             }
-                            MicroIndexTag(bTxt, basisMode == "rear", palette) { onToggleBasisInvert() }
+                            MicroCompactTag(bTxt, basisMode == "rear", palette) { onToggleBasisInvert() }
                         }
-                        MicroDensityBar(activeCount = if (bleConnected) 6 else 2, total = 6, p = palette)
-                        Text(
-                            cloudStatus,
-                            color = palette.inkMuted,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // Single-tap 3-mode theme cycler (Trắng / Dark / Xanh KT)
+                        MicroCompactTag(palette.mode.shortTag, false, palette) {
+                            val modes = SInThemeMode.values()
+                            val next = modes[(palette.mode.ordinal + 1) % modes.size]
+                            onThemeChange(next)
+                        }
                         if (updateInfo?.hasUpdate == true) {
-                            MicroIndexTag("UPD v${updateInfo.latestVersion}", true, palette, accentActive = true) { activeTab = 2 }
+                            MicroCompactTag("UPD", true, palette, accentActive = true) { activeTab = 2 }
                         }
-                        MicroIndexTag("XUẤT →", true, palette) { showExportDialog = true }
+                        MicroCompactTag("XUẤT", true, palette) { showExportDialog = true }
+                        if (activeTab == 0) {
+                            MicroCompactTag("⛶", false, palette) { canvasFullscreen = true }
+                        }
                     }
                 }
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.borderStrong))
             }
-            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.borderStrong))
 
-            // === MAIN VIEWPORT ===
+            // === MAIN VIEWPORT (Landscape Split vs Portrait Maximized) ===
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (activeTab) {
-                    0 -> FloorPlanTab(
+                if (activeTab == 0) {
+                    FloorPlanTab(
                         p = palette,
                         project = project,
+                        isLandscape = isLandscape,
+                        canvasFullscreen = canvasFullscreen,
+                        activeTab = activeTab,
                         selectedWallId = selectedWallId,
                         selectedBeamId = selectedBeamId,
                         laserTarget = laserTarget,
@@ -1359,6 +1675,8 @@ private fun SInAppRoot(
                         singleShotBusy = singleShotBusy,
                         liveMm = liveMm,
                         toastMsg = toastMsg,
+                        onSelectTab = { activeTab = it },
+                        onToggleCanvasFullscreen = { canvasFullscreen = !canvasFullscreen },
                         onOpenCtDialog = { showCtDialog = true },
                         onSelectWall = onSelectWall,
                         onSelectBeam = onSelectBeam,
@@ -1387,93 +1705,129 @@ private fun SInAppRoot(
                         onToggleContinuous = onToggleContinuous,
                         onTakeLive = onTakeLive
                     )
-                    1 -> LaserAndSketchUpTab(
-                        p = palette,
-                        bleConnected = bleConnected,
-                        bleDeviceName = bleDeviceName,
-                        bleStatus = bleStatus,
-                        bleScanning = bleScanning,
-                        scannedDevices = scannedDevices,
-                        showAllBle = showAllBle,
-                        totalBleSeen = totalBleSeen,
-                        lastMm = lastMm,
-                        liveMm = liveMm,
-                        continuousMode = continuousMode,
-                        singleShotBusy = singleShotBusy,
-                        laserOn = laserOn,
-                        voiceEnabled = voiceEnabled,
-                        voiceStyle = voiceStyle,
-                        voiceUnit = voiceUnit,
-                        basisMode = basisMode,
-                        rawStatusHex = rawStatusHex,
-                        pcHost = pcHost,
-                        pushSingleToPc = pushSingleToPc,
-                        pcOnline = pcOnline,
-                        pcStatus = pcStatus,
-                        toastMsg = toastMsg,
-                        onScanBle = onScanBle,
-                        onToggleShowAllBle = onToggleShowAllBle,
-                        onOpenBleAppSettings = onOpenBleAppSettings,
-                        onConnectBle = onConnectBle,
-                        onReconnectBle = onReconnectBle,
-                        onDisconnectBle = onDisconnectBle,
-                        onTriggerMeasure = onTriggerMeasure,
-                        onToggleContinuous = onToggleContinuous,
-                        onTakeLive = onTakeLive,
-                        onLaserOn = onLaserOn,
-                        onLaserOff = onLaserOff,
-                        onToggleVoice = onToggleVoice,
-                        onToggleVoiceUnit = onToggleVoiceUnit,
-                        onSetVoiceStyle = onSetVoiceStyle,
-                        onTestVoice = onTestVoice,
-                        onToggleBasisInvert = onToggleBasisInvert,
-                        onQueryState = onQueryState,
-                        onPcHostChange = onPcHostChange,
-                        onPushSingleToggle = onPushSingleToggle,
-                        onDiscoverPc = onDiscoverPc,
-                        onPingPc = onPingPc,
-                        onPushPlanToSketchUp = onPushPlanToSketchUp
-                    )
-                    2 -> DriveAndProjectsTab(
-                        p = palette,
-                        activeProjectId = project.id,
-                        allProjects = allProjects,
-                        googleAccount = googleAccount,
-                        driveFiles = driveFiles,
-                        cloudStatus = cloudStatus,
-                        githubRepo = githubRepo,
-                        updateInfo = updateInfo,
-                        updateStatus = updateStatus,
-                        updateProgress = updateProgress,
-                        toastMsg = toastMsg,
-                        onSwitchProject = { onSwitchProject(it); activeTab = 0 },
-                        onCreateProject = { onCreateProject(it); activeTab = 0 },
-                        onDeleteProject = onDeleteProject,
-                        onGoogleSignIn = onGoogleSignIn,
-                        onGoogleSignOut = onGoogleSignOut,
-                        onToggleAutoSync = onToggleAutoSync,
-                        onSyncDriveNow = onSyncDriveNow,
-                        onLoadDriveList = onLoadDriveList,
-                        onRestoreDriveFile = { onRestoreDriveFile(it); activeTab = 0 },
-                        onGithubRepoChange = onGithubRepoChange,
-                        onCheckGitHubUpdate = onCheckGitHubUpdate,
-                        onInstallGitHubUpdate = onInstallGitHubUpdate
-                    )
+                } else {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            if (activeTab == 1) {
+                                LaserAndSketchUpTab(
+                                    p = palette,
+                                    bleConnected = bleConnected,
+                                    bleDeviceName = bleDeviceName,
+                                    bleStatus = bleStatus,
+                                    bleScanning = bleScanning,
+                                    scannedDevices = scannedDevices,
+                                    showAllBle = showAllBle,
+                                    totalBleSeen = totalBleSeen,
+                                    lastMm = lastMm,
+                                    liveMm = liveMm,
+                                    continuousMode = continuousMode,
+                                    singleShotBusy = singleShotBusy,
+                                    laserOn = laserOn,
+                                    voiceEnabled = voiceEnabled,
+                                    voiceStyle = voiceStyle,
+                                    voiceUnit = voiceUnit,
+                                    basisMode = basisMode,
+                                    rawStatusHex = rawStatusHex,
+                                    pcHost = pcHost,
+                                    pushSingleToPc = pushSingleToPc,
+                                    pcOnline = pcOnline,
+                                    pcStatus = pcStatus,
+                                    toastMsg = toastMsg,
+                                    onScanBle = onScanBle,
+                                    onToggleShowAllBle = onToggleShowAllBle,
+                                    onOpenBleAppSettings = onOpenBleAppSettings,
+                                    onConnectBle = onConnectBle,
+                                    onReconnectBle = onReconnectBle,
+                                    onDisconnectBle = onDisconnectBle,
+                                    onTriggerMeasure = onTriggerMeasure,
+                                    onToggleContinuous = onToggleContinuous,
+                                    onTakeLive = onTakeLive,
+                                    onLaserOn = onLaserOn,
+                                    onLaserOff = onLaserOff,
+                                    onToggleVoice = onToggleVoice,
+                                    onToggleVoiceUnit = onToggleVoiceUnit,
+                                    onSetVoiceStyle = onSetVoiceStyle,
+                                    onTestVoice = onTestVoice,
+                                    onToggleBasisInvert = onToggleBasisInvert,
+                                    onQueryState = onQueryState,
+                                    onPcHostChange = onPcHostChange,
+                                    onPushSingleToggle = onPushSingleToggle,
+                                    onDiscoverPc = onDiscoverPc,
+                                    onPingPc = onPingPc,
+                                    onPushPlanToSketchUp = onPushPlanToSketchUp
+                                )
+                            } else {
+                                DriveAndProjectsTab(
+                                    p = palette,
+                                    activeProjectId = project.id,
+                                    surveyProjects = surveyProjects,
+                                    allDrawings = allProjects,
+                                    pcOnline = pcOnline,
+                                    pcHost = pcHost,
+                                    googleAccount = googleAccount,
+                                    driveFiles = driveFiles,
+                                    cloudStatus = cloudStatus,
+                                    githubRepo = githubRepo,
+                                    updateInfo = updateInfo,
+                                    updateStatus = updateStatus,
+                                    updateProgress = updateProgress,
+                                    toastMsg = toastMsg,
+                                    onSwitchDrawing = { onSwitchProject(it); activeTab = 0 },
+                                    onCreateSurveyProject = { onCreateSurveyProject(it) },
+                                    onRenameSurveyProject = onRenameSurveyProject,
+                                    onToggleSurveyProjectLock = onToggleSurveyProjectLock,
+                                    onDeleteSurveyProject = onDeleteSurveyProject,
+                                    onCreateDrawingInProject = { pId, dName -> onCreateDrawingInProject(pId, dName); activeTab = 0 },
+                                    onToggleDrawingLock = onToggleDrawingLock,
+                                    onDeleteDrawing = onDeleteDrawing,
+                                    onSyncWorkspaceWithPc = onSyncWorkspaceWithPc,
+                                    onGoogleSignIn = onGoogleSignIn,
+                                    onGoogleSignOut = onGoogleSignOut,
+                                    onToggleAutoSync = onToggleAutoSync,
+                                    onSyncDriveNow = onSyncDriveNow,
+                                    onLoadDriveList = onLoadDriveList,
+                                    onRestoreDriveFile = { onRestoreDriveFile(it); activeTab = 0 },
+                                    onGithubRepoChange = onGithubRepoChange,
+                                    onCheckGitHubUpdate = onCheckGitHubUpdate,
+                                    onInstallGitHubUpdate = onInstallGitHubUpdate
+                                )
+                            }
+                        }
+                        // Landscape Vertical Nav Rail for Tabs B1 / C1 (saves bottom height!)
+                        if (isLandscape) {
+                            Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(palette.borderStrong))
+                            Column(
+                                modifier = Modifier
+                                    .width(52.dp)
+                                    .fillMaxHeight()
+                                    .background(palette.surface)
+                                    .padding(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.Bottom),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                MicroCompactTag("A1", activeTab == 0, palette, Modifier.fillMaxWidth()) { activeTab = 0 }
+                                MicroCompactTag("B1", activeTab == 1, palette, Modifier.fillMaxWidth()) { activeTab = 1 }
+                                MicroCompactTag("C1", activeTab == 2, palette, Modifier.fillMaxWidth()) { activeTab = 2 }
+                            }
+                        }
+                    }
                 }
             }
 
-            // === BOTTOM INDEX TAG NAVIGATION ===
-            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.borderStrong))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.bg)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                MicroIndexTag("A1 · MẶT BẰNG", activeTab == 0, palette, modifier = Modifier.weight(1f)) { activeTab = 0 }
-                MicroIndexTag("B1 · THƯỚC / SU", activeTab == 1, palette, modifier = Modifier.weight(1f)) { activeTab = 1 }
-                MicroIndexTag("C1 · DRIVE", activeTab == 2, palette, modifier = Modifier.weight(1f)) { activeTab = 2 }
+            // === SLIM BOTTOM NAV (Portrait Only & Hidden in Fullscreen!) ===
+            if (!isLandscape && !(activeTab == 0 && canvasFullscreen)) {
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.borderStrong))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.bg)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    MicroCompactTag("A1 · BẢN VẼ", activeTab == 0, palette, modifier = Modifier.weight(1f)) { activeTab = 0 }
+                    MicroCompactTag("B1 · THƯỚC/SU", activeTab == 1, palette, modifier = Modifier.weight(1f)) { activeTab = 1 }
+                    MicroCompactTag("C1 · DỰ ÁN", activeTab == 2, palette, modifier = Modifier.weight(1f)) { activeTab = 2 }
+                }
             }
         }
     }
@@ -1674,12 +2028,15 @@ private fun ExportRow(title: String, sub: String, p: SInPalette, onSave: () -> U
 }
 
 // =========================================================================
-// TAB A1: FLOORPLAN + 8-DIRECTION ARROW SET + WALLS / DOORS / BEAMS
+// TAB A1: MAXIMIZED FLOORPLAN CANVAS (PORTRAIT + LANDSCAPE + FULLSCREEN)
 // =========================================================================
 @Composable
 private fun FloorPlanTab(
     p: SInPalette,
     project: FloorPlanProject,
+    isLandscape: Boolean,
+    canvasFullscreen: Boolean,
+    activeTab: Int,
     selectedWallId: String?,
     selectedBeamId: String?,
     laserTarget: LaserTarget,
@@ -1698,6 +2055,8 @@ private fun FloorPlanTab(
     singleShotBusy: Boolean,
     liveMm: Int?,
     toastMsg: String,
+    onSelectTab: (Int) -> Unit,
+    onToggleCanvasFullscreen: () -> Unit,
     onOpenCtDialog: () -> Unit,
     onSelectWall: (String?) -> Unit,
     onSelectBeam: (String?) -> Unit,
@@ -1729,187 +2088,76 @@ private fun FloorPlanTab(
     val selectedWall = project.walls.find { it.id == selectedWallId }
     val selectedBeam = project.beams.find { it.id == selectedBeamId }
     val drawStartPoint = project.walls.lastOrNull()?.let { Offset(it.x2, it.y2) } ?: Offset.Zero
-    val wallCount = project.walls.count { !it.isLineOnly }
-    val lineCount = project.walls.count { it.isLineOnly }
     val doneCount = project.measuredWallCount()
+    val areaStr = String.format(Locale.US, "%.2f", project.computeAreaSqm())
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
-        // BOLDR Mode Switcher Strip (VẼ PHÁC -> CHỌN & ĐO -> ĐO NỐI TIẾP)
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            CanvasInteractionMode.values().forEach { m ->
-                MicroIndexTag(
-                    text = m.label,
-                    active = canvasMode == m,
-                    p = p,
-                    accentActive = (canvasMode == m && m == CanvasInteractionMode.ASSIGN),
-                    modifier = Modifier.weight(1f)
-                ) { onSetCanvasMode(m) }
-            }
+    var controlsExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(selectedWallId, selectedBeamId) {
+        if (selectedWallId != null || selectedBeamId != null) {
+            controlsExpanded = true
         }
+    }
+    val showFullDrawer = controlsExpanded || selectedWall != null || selectedBeam != null
 
-        // Spec Strip: CT (editable), Area, Progress (Green), Wall/Line/Beam count
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(bottom = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            MicroIndexTag("CT: ${project.ceilingHeightMm} MM ✎", true, p) { onOpenCtDialog() }
-            MicroSpecTag("DT ${String.format(Locale.US, "%.2f", project.computeAreaSqm())}M²", p)
-            MicroSpecTag("XANH:$doneCount/${project.walls.size}", p)
-            MicroSpecTag("TƯỜNG:$wallCount", p)
-            if (lineCount > 0) MicroSpecTag("LINE:$lineCount", p)
-            MicroSpecTag("DẦM:${project.beams.size}", p)
-        }
-
-        // Continuous LIVE strip right above canvas for 1-thumb capture
-        if (continuousMode) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 5.dp)
-                    .background(p.activeFill)
-                    .border(1.dp, p.laserAccent)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    if (liveMm != null) "[LIVE] $liveMm MM (${String.format(Locale.US, "%.3f", liveMm / 1000.0)}M)"
-                    else "[LIVE] ĐANG ĐO LIÊN TIẾP...",
-                    color = p.activeInk,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f)
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    MicroIndexTag("LẤY SỐ ĐO", true, p, accentActive = true, onClick = onTakeLive)
-                    MicroIndexTag("■ DỪNG", false, p, onClick = onToggleContinuous)
+    @Composable
+    fun ContextualPanelBody() {
+        when {
+            selectedWall != null -> WallInspector(
+                p = p,
+                project = project,
+                wall = selectedWall,
+                bleConnected = bleConnected,
+                singleShotBusy = singleShotBusy,
+                continuousMode = continuousMode,
+                liveMm = liveMm,
+                boldrKeepOrtho = boldrKeepOrtho,
+                boldrAutoAdvance = boldrAutoAdvance,
+                flipEdgeAnchor = flipEdgeAnchor,
+                onUpdateProject = onUpdateProject,
+                onApplyManualWallLength = onApplyManualWallLength,
+                onFlipEdgeAnchor = onFlipEdgeAnchor,
+                onToggleBoldrKeepOrtho = onToggleBoldrKeepOrtho,
+                onToggleBoldrAutoAdvance = onToggleBoldrAutoAdvance,
+                onTriggerMeasure = onTriggerMeasure,
+                onToggleContinuous = onToggleContinuous,
+                onTakeLive = onTakeLive,
+                onSetLaserTarget = { tgt ->
+                    onSetLaserTarget(tgt)
+                    if (bleConnected) onTriggerMeasure()
+                },
+                onDeleteWall = {
+                    onUpdateProject(project.copy(walls = project.walls.filterNot { it.id == selectedWall.id }))
+                    onSelectWall(null)
+                    controlsExpanded = false
+                },
+                onClose = {
+                    onSelectWall(null)
+                    controlsExpanded = false
                 }
-            }
-        }
+            )
 
-        // Laser Target Banner when measuring a specific sub-parameter or selected wall
-        if (laserTarget !is LaserTarget.NewWall) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 5.dp)
-                    .background(p.laserAccent)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "TARGET → ${laserTarget.hint.uppercase()}",
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (bleConnected && continuousMode && liveMm != null) {
-                        MicroIndexTag("LẤY $liveMm", true, p, onClick = onTakeLive)
-                    } else if (bleConnected) {
-                        MicroIndexTag(if (singleShotBusy) "ĐANG ĐO..." else "ĐO 1 PHÁT", true, p, onClick = onTriggerMeasure)
-                    }
-                    MicroIndexTag("HỦY", false, p) {
-                        onSetLaserTarget(LaserTarget.NewWall)
-                        onSelectWall(null)
-                    }
+            selectedBeam != null -> BeamInspector(
+                p = p,
+                project = project,
+                beam = selectedBeam,
+                onUpdateProject = onUpdateProject,
+                onSetLaserTarget = { tgt ->
+                    onSetLaserTarget(tgt)
+                    if (bleConnected) onTriggerMeasure()
+                },
+                onDeleteBeam = {
+                    onUpdateProject(project.copy(beams = project.beams.filterNot { it.id == selectedBeam.id }))
+                    onSelectBeam(null)
+                    controlsExpanded = false
+                },
+                onClose = {
+                    onSelectBeam(null)
+                    controlsExpanded = false
                 }
-            }
-        }
+            )
 
-        // Interactive BOLDR 2D Blueprint Canvas
-        FloorPlanCanvas(
-            project = project,
-            palette = p,
-            interactionMode = canvasMode,
-            sketchAnchorPoint = sketchAnchorPin,
-            selectedWallId = selectedWallId,
-            selectedBeamId = selectedBeamId,
-            flipEdgeAnchor = flipEdgeAnchor,
-            nextWallAngleDeg = nextAngleDeg,
-            snapOrtho = snapOrtho,
-            drawStartPoint = drawStartPoint,
-            drawLineMode = drawLineMode,
-            fitTrigger = fitTrigger,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            onSelectWall = onSelectWall,
-            onSelectBeam = onSelectBeam,
-            onSketchTapWorld = onSketchTapWorld,
-            onAimDirectionDeg = onSetNextAngle,
-            onMoveBeam = onMoveBeam
-        )
-
-        Spacer(Modifier.height(6.dp))
-
-        // Contextual Micrographics Panel
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 152.dp, max = 265.dp)
-                .background(p.surface)
-                .border(1.dp, p.borderStrong)
-                .padding(9.dp)
-        ) {
-            when {
-                selectedWall != null -> WallInspector(
-                    p = p,
-                    project = project,
-                    wall = selectedWall,
-                    bleConnected = bleConnected,
-                    singleShotBusy = singleShotBusy,
-                    continuousMode = continuousMode,
-                    liveMm = liveMm,
-                    boldrKeepOrtho = boldrKeepOrtho,
-                    boldrAutoAdvance = boldrAutoAdvance,
-                    flipEdgeAnchor = flipEdgeAnchor,
-                    onUpdateProject = onUpdateProject,
-                    onApplyManualWallLength = onApplyManualWallLength,
-                    onFlipEdgeAnchor = onFlipEdgeAnchor,
-                    onToggleBoldrKeepOrtho = onToggleBoldrKeepOrtho,
-                    onToggleBoldrAutoAdvance = onToggleBoldrAutoAdvance,
-                    onTriggerMeasure = onTriggerMeasure,
-                    onToggleContinuous = onToggleContinuous,
-                    onTakeLive = onTakeLive,
-                    onSetLaserTarget = { tgt ->
-                        onSetLaserTarget(tgt)
-                        if (bleConnected) onTriggerMeasure()
-                    },
-                    onDeleteWall = {
-                        onUpdateProject(project.copy(walls = project.walls.filterNot { it.id == selectedWall.id }))
-                        onSelectWall(null)
-                    },
-                    onClose = { onSelectWall(null) }
-                )
-
-                selectedBeam != null -> BeamInspector(
-                    p = p,
-                    project = project,
-                    beam = selectedBeam,
-                    onUpdateProject = onUpdateProject,
-                    onSetLaserTarget = { tgt ->
-                        onSetLaserTarget(tgt)
-                        if (bleConnected) onTriggerMeasure()
-                    },
-                    onDeleteBeam = {
-                        onUpdateProject(project.copy(beams = project.beams.filterNot { it.id == selectedBeam.id }))
-                        onSelectBeam(null)
-                    },
-                    onClose = { onSelectBeam(null) }
-                )
-
-                canvasMode == CanvasInteractionMode.SKETCH -> BoldrSketchControls(
+            canvasMode == CanvasInteractionMode.SKETCH -> Box(Modifier.verticalScroll(rememberScrollState())) {
+                BoldrSketchControls(
                     p = p,
                     drawLineMode = drawLineMode,
                     snapOrtho = snapOrtho,
@@ -1925,8 +2173,10 @@ private fun FloorPlanTab(
                     onAddBeam = onAddBeam,
                     onOpenAngleDialog = onOpenAngleDialog
                 )
+            }
 
-                canvasMode == CanvasInteractionMode.ASSIGN -> BoldrAssignControls(
+            canvasMode == CanvasInteractionMode.ASSIGN -> Box(Modifier.verticalScroll(rememberScrollState())) {
+                BoldrAssignControls(
                     p = p,
                     project = project,
                     bleConnected = bleConnected,
@@ -1947,8 +2197,10 @@ private fun FloorPlanTab(
                     onAddBeam = onAddBeam,
                     onOpenAngleDialog = onOpenAngleDialog
                 )
+            }
 
-                else -> WallDrawControls(
+            else -> Box(Modifier.verticalScroll(rememberScrollState())) {
+                WallDrawControls(
                     p = p,
                     nextAngleDeg = nextAngleDeg,
                     drawLineMode = drawLineMode,
@@ -1976,6 +2228,449 @@ private fun FloorPlanTab(
                         onTakeLive()
                     }
                 )
+            }
+        }
+    }
+
+    // === 1. EDGE-TO-EDGE FULLSCREEN CANVAS MODE (>95% Screen Area!) ===
+    if (canvasFullscreen) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            FloorPlanCanvas(
+                project = project,
+                palette = p,
+                interactionMode = canvasMode,
+                sketchAnchorPoint = sketchAnchorPin,
+                selectedWallId = selectedWallId,
+                selectedBeamId = selectedBeamId,
+                flipEdgeAnchor = flipEdgeAnchor,
+                nextWallAngleDeg = nextAngleDeg,
+                snapOrtho = snapOrtho,
+                drawStartPoint = drawStartPoint,
+                drawLineMode = drawLineMode,
+                fitTrigger = fitTrigger,
+                modifier = Modifier.fillMaxSize(),
+                onSelectWall = onSelectWall,
+                onSelectBeam = onSelectBeam,
+                onSketchTapWorld = onSketchTapWorld,
+                onAimDirectionDeg = onSetNextAngle,
+                onMoveBeam = onMoveBeam
+            )
+
+            // Floating compact target / live indicator top-center
+            if (continuousMode || laserTarget !is LaserTarget.NewWall) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp)
+                        .background(if (continuousMode) p.activeFill else p.laserAccent)
+                        .border(1.dp, p.borderStrong)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (continuousMode) (if (liveMm != null) "LIVE ${liveMm}MM" else "LIVE...")
+                        else laserTarget.hint.uppercase(),
+                        color = if (continuousMode) p.activeInk else Color.White,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp
+                    )
+                    if (laserTarget !is LaserTarget.NewWall) {
+                        MicroCompactTag("✕", false, p) {
+                            onSetLaserTarget(LaserTarget.NewWall)
+                            onSelectWall(null)
+                        }
+                    }
+                }
+            }
+
+            // Floating 1-thumb capture + exit fullscreen bottom-right
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MicroCompactTag("CT:${project.ceilingHeightMm}", false, p, onClick = onOpenCtDialog)
+                if (continuousMode) {
+                    MicroCompactTag(if (liveMm != null) "LẤY $liveMm" else "LẤY", true, p, accentActive = true, onClick = onTakeLive)
+                    MicroCompactTag("■", false, p, onClick = onToggleContinuous)
+                } else {
+                    MicroCompactTag(
+                        if (singleShotBusy) "..." else "ĐO 1 PHÁT",
+                        true,
+                        p,
+                        accentActive = bleConnected,
+                        onClick = onTriggerMeasure
+                    )
+                }
+                MicroCompactTag("⤡ THOÁT", true, p, onClick = onToggleCanvasFullscreen)
+            }
+        }
+        return
+    }
+
+    // === 2. LANDSCAPE SPLIT LAYOUT (Full-Height Canvas Left + Slim Collapsible Rail/Drawer Right) ===
+    if (isLandscape) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            // Maximized Left Canvas (85%–92% width × 100% viewport height)
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                FloorPlanCanvas(
+                    project = project,
+                    palette = p,
+                    interactionMode = canvasMode,
+                    sketchAnchorPoint = sketchAnchorPin,
+                    selectedWallId = selectedWallId,
+                    selectedBeamId = selectedBeamId,
+                    flipEdgeAnchor = flipEdgeAnchor,
+                    nextWallAngleDeg = nextAngleDeg,
+                    snapOrtho = snapOrtho,
+                    drawStartPoint = drawStartPoint,
+                    drawLineMode = drawLineMode,
+                    fitTrigger = fitTrigger,
+                    modifier = Modifier.fillMaxSize(),
+                    onSelectWall = onSelectWall,
+                    onSelectBeam = onSelectBeam,
+                    onSketchTapWorld = onSketchTapWorld,
+                    onAimDirectionDeg = onSetNextAngle,
+                    onMoveBeam = onMoveBeam
+                )
+
+                // Compact top-center spec / live bar inside landscape canvas
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MicroCompactTag("CT:${project.ceilingHeightMm}✎", true, p, onClick = onOpenCtDialog)
+                    Box(
+                        modifier = Modifier
+                            .background(p.canvasBg.copy(alpha = 0.9f))
+                            .border(1.dp, p.border)
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            "${areaStr}M² · ✓$doneCount/${project.walls.size}",
+                            color = p.ink,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (continuousMode) {
+                        MicroCompactTag(if (liveMm != null) "LIVE $liveMm · LẤY" else "LIVE...", true, p, accentActive = true, onClick = onTakeLive)
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(p.borderStrong))
+
+            // Right Collapsible Tool Rail (54dp) OR Side Inspector Drawer (254dp)
+            if (!showFullDrawer) {
+                Column(
+                    modifier = Modifier
+                        .width(54.dp)
+                        .fillMaxHeight()
+                        .background(p.surface)
+                        .padding(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    MicroCompactTag("«", true, p, Modifier.fillMaxWidth()) { controlsExpanded = true }
+                    MicroCompactTag("✎", canvasMode == CanvasInteractionMode.SKETCH, p, Modifier.fillMaxWidth()) {
+                        onSetCanvasMode(CanvasInteractionMode.SKETCH)
+                    }
+                    MicroCompactTag("⌖", canvasMode == CanvasInteractionMode.ASSIGN, p, accentActive = canvasMode == CanvasInteractionMode.ASSIGN, modifier = Modifier.fillMaxWidth()) {
+                        onSetCanvasMode(CanvasInteractionMode.ASSIGN)
+                    }
+                    MicroCompactTag("➤", canvasMode == CanvasInteractionMode.AIM, p, Modifier.fillMaxWidth()) {
+                        onSetCanvasMode(CanvasInteractionMode.AIM)
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                    if (canvasMode == CanvasInteractionMode.SKETCH) {
+                        MicroCompactTag("HCN", false, p, Modifier.fillMaxWidth()) { onCreateDraftPreset("RECT") }
+                        MicroCompactTag("KHÉP", project.walls.size >= 2, p, Modifier.fillMaxWidth(), onClick = onClosePolygon)
+                    } else if (continuousMode) {
+                        MicroCompactTag("LẤY", liveMm != null, p, accentActive = liveMm != null, modifier = Modifier.fillMaxWidth(), onClick = onTakeLive)
+                        MicroCompactTag("■", true, p, Modifier.fillMaxWidth(), onClick = onToggleContinuous)
+                    } else {
+                        MicroCompactTag(if (singleShotBusy) "..." else "ĐO", true, p, accentActive = bleConnected, modifier = Modifier.fillMaxWidth(), onClick = onTriggerMeasure)
+                        MicroCompactTag("LIÊN", false, p, Modifier.fillMaxWidth(), onClick = onToggleContinuous)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                    MicroCompactTag("A1", activeTab == 0, p, Modifier.fillMaxWidth()) { onSelectTab(0) }
+                    MicroCompactTag("B1", activeTab == 1, p, Modifier.fillMaxWidth()) { onSelectTab(1) }
+                    MicroCompactTag("C1", activeTab == 2, p, Modifier.fillMaxWidth()) { onSelectTab(2) }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .width(256.dp)
+                        .fillMaxHeight()
+                        .background(p.surface)
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MicroCompactTag("✎", canvasMode == CanvasInteractionMode.SKETCH, p, Modifier.weight(1f)) { onSetCanvasMode(CanvasInteractionMode.SKETCH) }
+                        MicroCompactTag("⌖", canvasMode == CanvasInteractionMode.ASSIGN, p, accentActive = canvasMode == CanvasInteractionMode.ASSIGN, modifier = Modifier.weight(1f)) { onSetCanvasMode(CanvasInteractionMode.ASSIGN) }
+                        MicroCompactTag("➤", canvasMode == CanvasInteractionMode.AIM, p, Modifier.weight(1f)) { onSetCanvasMode(CanvasInteractionMode.AIM) }
+                        MicroCompactTag("»", true, p) {
+                            controlsExpanded = false
+                            onSelectWall(null)
+                            onSelectBeam(null)
+                        }
+                    }
+                    if (laserTarget !is LaserTarget.NewWall) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(p.laserAccent)
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                laserTarget.hint.uppercase(),
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MicroCompactTag("✕", false, p) {
+                                onSetLaserTarget(LaserTarget.NewWall)
+                                onSelectWall(null)
+                            }
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        ContextualPanelBody()
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MicroCompactTag("A1", activeTab == 0, p, Modifier.weight(1f)) { onSelectTab(0) }
+                        MicroCompactTag("B1", activeTab == 1, p, Modifier.weight(1f)) { onSelectTab(1) }
+                        MicroCompactTag("C1", activeTab == 2, p, Modifier.weight(1f)) { onSelectTab(2) }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // === 3. PORTRAIT MAXIMIZED LAYOUT (Single Slim Top Bar + Maximized Canvas + Collapsible Bottom Tray) ===
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp)) {
+        // Combined Single Ultra-Slim Mode + CT/Area Strip (~28dp total!)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MicroCompactTag("✎ PHÁC", canvasMode == CanvasInteractionMode.SKETCH, p) { onSetCanvasMode(CanvasInteractionMode.SKETCH) }
+            MicroCompactTag("⌖ ĐO CẠNH", canvasMode == CanvasInteractionMode.ASSIGN, p, accentActive = canvasMode == CanvasInteractionMode.ASSIGN) { onSetCanvasMode(CanvasInteractionMode.ASSIGN) }
+            MicroCompactTag("➤ NỐI TIẾP", canvasMode == CanvasInteractionMode.AIM, p) { onSetCanvasMode(CanvasInteractionMode.AIM) }
+            MicroCompactTag("CT:${project.ceilingHeightMm}✎", true, p, onClick = onOpenCtDialog)
+            Box(
+                modifier = Modifier
+                    .background(p.surface)
+                    .border(1.dp, p.border)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    "${areaStr}M² · ✓$doneCount/${project.walls.size}",
+                    color = p.ink,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Continuous LIVE strip when active
+        if (continuousMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+                    .background(p.activeFill)
+                    .border(1.dp, p.laserAccent)
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (liveMm != null) "[LIVE] $liveMm MM (${String.format(Locale.US, "%.3f", liveMm / 1000.0)}M)"
+                    else "[LIVE] ĐANG ĐO LIÊN TIẾP...",
+                    color = p.activeInk,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    MicroCompactTag("LẤY SỐ ĐO", true, p, accentActive = true, onClick = onTakeLive)
+                    MicroCompactTag("■ DỪNG", false, p, onClick = onToggleContinuous)
+                }
+            }
+        }
+
+        // Laser Target Banner when measuring specific field
+        if (laserTarget !is LaserTarget.NewWall) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+                    .background(p.laserAccent)
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "TARGET → ${laserTarget.hint.uppercase()}",
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (bleConnected && continuousMode && liveMm != null) {
+                        MicroCompactTag("LẤY $liveMm", true, p, onClick = onTakeLive)
+                    } else if (bleConnected) {
+                        MicroCompactTag(if (singleShotBusy) "..." else "ĐO 1 PHÁT", true, p, onClick = onTriggerMeasure)
+                    }
+                    MicroCompactTag("✕", false, p) {
+                        onSetLaserTarget(LaserTarget.NewWall)
+                        onSelectWall(null)
+                    }
+                }
+            }
+        }
+
+        // MAXIMIZED Interactive BOLDR 2D Blueprint Canvas (~78–82% screen height when tray collapsed!)
+        FloorPlanCanvas(
+            project = project,
+            palette = p,
+            interactionMode = canvasMode,
+            sketchAnchorPoint = sketchAnchorPin,
+            selectedWallId = selectedWallId,
+            selectedBeamId = selectedBeamId,
+            flipEdgeAnchor = flipEdgeAnchor,
+            nextWallAngleDeg = nextAngleDeg,
+            snapOrtho = snapOrtho,
+            drawStartPoint = drawStartPoint,
+            drawLineMode = drawLineMode,
+            fitTrigger = fitTrigger,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            onSelectWall = onSelectWall,
+            onSelectBeam = onSelectBeam,
+            onSketchTapWorld = onSketchTapWorld,
+            onAimDirectionDeg = onSetNextAngle,
+            onMoveBeam = onMoveBeam
+        )
+
+        Spacer(Modifier.height(4.dp))
+
+        // COLLAPSIBLE BOTTOM CONTROL TRAY
+        if (!showFullDrawer) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .border(1.dp, p.borderStrong)
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                when (canvasMode) {
+                    CanvasInteractionMode.SKETCH -> {
+                        MicroCompactTag("▭ HCN", true, p, Modifier.weight(0.95f)) { onCreateDraftPreset("RECT") }
+                        MicroCompactTag("⌐ L", false, p, Modifier.weight(0.65f)) { onCreateDraftPreset("L") }
+                        MicroCompactTag("KHÉP", project.walls.size >= 2, p, Modifier.weight(0.75f), onClick = onClosePolygon)
+                        MicroCompactTag("→ ĐO", project.walls.isNotEmpty(), p, accentActive = project.walls.isNotEmpty(), modifier = Modifier.weight(0.8f)) {
+                            onSetCanvasMode(CanvasInteractionMode.ASSIGN)
+                        }
+                    }
+                    CanvasInteractionMode.ASSIGN -> {
+                        MicroCompactTag("CẠNH $doneCount/${project.walls.size}", false, p, Modifier.weight(0.95f), onClick = onSelectNextUnmeasured)
+                        if (continuousMode) {
+                            MicroCompactTag("■ DỪNG", true, p, Modifier.weight(0.75f), onClick = onToggleContinuous)
+                            MicroCompactTag(if (liveMm != null) "LẤY $liveMm" else "LẤY", liveMm != null, p, accentActive = liveMm != null, modifier = Modifier.weight(1f), onClick = onTakeLive)
+                        } else {
+                            MicroCompactTag("LIÊN TIẾP", false, p, Modifier.weight(0.85f), onClick = onToggleContinuous)
+                            MicroCompactTag(if (singleShotBusy) "..." else "ĐO 1 PHÁT", true, p, accentActive = bleConnected, modifier = Modifier.weight(1.05f), onClick = onTriggerMeasure)
+                        }
+                    }
+                    CanvasInteractionMode.AIM -> {
+                        MicroCompactTag("+ DẦM", false, p, Modifier.weight(0.75f), onClick = onAddBeam)
+                        if (continuousMode) {
+                            MicroCompactTag("■ DỪNG", true, p, Modifier.weight(0.75f), onClick = onToggleContinuous)
+                            MicroCompactTag(if (liveMm != null) "LẤY $liveMm" else "LẤY", liveMm != null, p, accentActive = liveMm != null, modifier = Modifier.weight(1f), onClick = onTakeLive)
+                        } else {
+                            MicroCompactTag("LIÊN TIẾP", false, p, Modifier.weight(0.85f), onClick = onToggleContinuous)
+                            MicroCompactTag(if (singleShotBusy) "..." else "ĐO 1 PHÁT", true, p, accentActive = bleConnected, modifier = Modifier.weight(1.05f), onClick = onTriggerMeasure)
+                        }
+                    }
+                }
+                MicroCompactTag("▲", true, p) { controlsExpanded = true }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .border(1.dp, p.borderStrong)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p.inputBg)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        toastMsg,
+                        color = p.inkMuted,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    MicroCompactTag("▼ THU GỌN", true, p) {
+                        controlsExpanded = false
+                        onSelectWall(null)
+                        onSelectBeam(null)
+                    }
+                }
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 144.dp, max = 232.dp)
+                        .padding(8.dp)
+                ) {
+                    ContextualPanelBody()
+                }
             }
         }
     }
@@ -2788,13 +3483,16 @@ private fun LaserAndSketchUpTab(
 }
 
 // =========================================================================
-// TAB C1: GOOGLE SIGN-IN + DRIVE AUTO-BACKUP + PROJECTS
+// TAB C1: 2-LEVEL PROJECT MANAGER + PC↔ANDROID SYNC + DRIVE + GITHUB OTA
 // =========================================================================
 @Composable
 private fun DriveAndProjectsTab(
     p: SInPalette,
     activeProjectId: String,
-    allProjects: List<FloorPlanProject>,
+    surveyProjects: List<SurveyProject>,
+    allDrawings: List<FloorPlanProject>,
+    pcOnline: Boolean,
+    pcHost: String,
     googleAccount: GoogleAccountState,
     driveFiles: List<DriveFileSummary>,
     cloudStatus: String,
@@ -2803,9 +3501,15 @@ private fun DriveAndProjectsTab(
     updateStatus: String,
     updateProgress: Int,
     toastMsg: String,
-    onSwitchProject: (String) -> Unit,
-    onCreateProject: (String) -> Unit,
-    onDeleteProject: (String) -> Unit,
+    onSwitchDrawing: (String) -> Unit,
+    onCreateSurveyProject: (String) -> Unit,
+    onRenameSurveyProject: (String, String) -> Unit,
+    onToggleSurveyProjectLock: (String) -> Unit,
+    onDeleteSurveyProject: (String) -> Unit,
+    onCreateDrawingInProject: (String, String) -> Unit,
+    onToggleDrawingLock: (String) -> Unit,
+    onDeleteDrawing: (String) -> Unit,
+    onSyncWorkspaceWithPc: () -> Unit,
     onGoogleSignIn: (String, String, String) -> Unit,
     onGoogleSignOut: () -> Unit,
     onToggleAutoSync: (Boolean) -> Unit,
@@ -2821,16 +3525,247 @@ private fun DriveAndProjectsTab(
     var showPwd by remember { mutableStateOf(false) }
     var scriptUrlTxt by remember(googleAccount.scriptUrl) { mutableStateOf(googleAccount.scriptUrl.ifBlank { GoogleDriveSyncManager.DEFAULT_SCRIPT_URL }) }
     var showAdvancedScript by remember { mutableStateOf(false) }
-    var newProjName by remember { mutableStateOf("") }
+
+    var newSurveyProjName by remember { mutableStateOf("") }
+    val expandedProjIds = remember { mutableStateMapOf<String, Boolean>() }
+    val newDrawingInputs = remember { mutableStateMapOf<String, String>() }
+
+    // Active parent project auto-expanded
+    val activeParentId = allDrawings.find { it.id == activeProjectId }?.projectId
+    LaunchedEffect(activeParentId) {
+        if (activeParentId != null) expandedProjIds[activeParentId] = true
+    }
+
+    // Confirmation & Rename Dialogs
+    var renamingProj by remember { mutableStateOf<SurveyProject?>(null) }
+    var confirmDeleteProj by remember { mutableStateOf<SurveyProject?>(null) }
+    var confirmDeleteDrawing by remember { mutableStateOf<FloorPlanProject?>(null) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(12.dp),
+        modifier = Modifier.fillMaxSize().padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // === SI-03: 2-LEVEL PROJECT MANAGER + PC ↔ ANDROID SYNC ===
         item {
-            MicroSectionRule("SI-03", "Google Drive Continuous Backup", p)
+            MicroSectionRule("SI-03", "Quản lý Dự án & Đồng bộ PC ↔ Android", p)
+            Column(
+                modifier = Modifier.fillMaxWidth().background(p.surface).border(1.dp, p.border).padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${surveyProjects.size} DỰ ÁN · ${allDrawings.size} BẢN VẼ",
+                        color = p.ink,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        cloudStatus,
+                        color = p.inkMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                }
+
+                // Sync PC ↔ Android + Drive row
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    MicroIndexTag(
+                        text = if (pcOnline) "⇄ ĐỒNG BỘ PC ✓" else "⇄ ĐỒNG BỘ PC",
+                        active = true,
+                        p = p,
+                        accentActive = pcOnline,
+                        modifier = Modifier.weight(1.15f),
+                        onClick = onSyncWorkspaceWithPc
+                    )
+                    MicroIndexTag(
+                        text = "☁ SAO LƯU DRIVE",
+                        active = false,
+                        p = p,
+                        modifier = Modifier.weight(1f),
+                        onClick = onSyncDriveNow
+                    )
+                }
+                if (pcHost.isNotBlank()) {
+                    Text(
+                        "PC BRIDGE: $pcHost (${if (pcOnline) "ONLINE · TỰ ĐỘNG ĐỒNG BỘ" else "CHỜ KẾT NỐI"})",
+                        color = p.inkMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp
+                    )
+                }
+
+                // Create new Survey Project
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    MicroTextInput(
+                        value = newSurveyProjName,
+                        onValueChange = { newSurveyProjName = it },
+                        placeholder = "TÊN DỰ ÁN MỚI (VD: BIỆT THỰ ANH NAM)...",
+                        p = p,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MicroIndexTag("+ DỰ ÁN", true, p) {
+                        onCreateSurveyProject(newSurveyProjName.trim())
+                        newSurveyProjName = ""
+                    }
+                }
+
+                // Project Accordion Cards
+                surveyProjects.forEachIndexed { pIdx, sp ->
+                    val children = allDrawings.filter { it.projectId == sp.id }
+                    val isExp = expandedProjIds[sp.id] ?: (sp.id == activeParentId || pIdx == 0)
+                    val hasLockedChild = children.any { it.locked }
+                    val canDeleteProj = !sp.locked && !hasLockedChild && surveyProjects.size > 1
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.inputBg)
+                            .border(1.dp, if (sp.id == activeParentId) p.borderStrong else p.border)
+                    ) {
+                        // Project Header Row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (sp.id == activeParentId) p.surface else p.inputBg)
+                                .clickable { expandedProjIds[sp.id] = !isExp }
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${if (isExp) "▾" else "▸"} ${if (sp.locked) "🔒 " else ""}${sp.name}",
+                                    color = p.ink,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "P0${pIdx + 1} · ${children.size} BẢN VẼ${if (sp.locked) " · ĐÃ KHÓA CHỐNG XÓA" else if (hasLockedChild) " · CÓ BẢN VẼ KHÓA" else ""}",
+                                    color = if (sp.locked) p.warnAccent else p.inkMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.5.sp
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                MicroCompactTag(
+                                    text = if (sp.locked) "🔒" else "🔓",
+                                    active = sp.locked,
+                                    p = p,
+                                    accentActive = sp.locked
+                                ) { onToggleSurveyProjectLock(sp.id) }
+                                MicroCompactTag("✎", false, p) { renamingProj = sp }
+                                MicroCompactTag(
+                                    text = "✕",
+                                    active = false,
+                                    p = p
+                                ) {
+                                    if (!canDeleteProj) {
+                                        onDeleteSurveyProject(sp.id) // triggers lock/min toast
+                                    } else {
+                                        confirmDeleteProj = sp
+                                    }
+                                }
+                            }
+                        }
+
+                        // Expanded Drawings List inside this Project
+                        if (isExp) {
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(7.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                // Add new drawing inside this project
+                                val drawInput = newDrawingInputs[sp.id] ?: ""
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    MicroTextInput(
+                                        value = drawInput,
+                                        onValueChange = { newDrawingInputs[sp.id] = it },
+                                        placeholder = "Thêm bản vẽ vào '${sp.name}'...",
+                                        p = p,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    MicroCompactTag("+ BẢN VẼ", true, p) {
+                                        onCreateDrawingInProject(sp.id, drawInput.trim())
+                                        newDrawingInputs[sp.id] = ""
+                                    }
+                                }
+
+                                if (children.isEmpty()) {
+                                    Text(
+                                        "Chưa có bản vẽ nào — bấm [+ BẢN VẼ] ở trên.",
+                                        color = p.inkMuted,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp
+                                    )
+                                } else {
+                                    children.forEachIndexed { dIdx, dr ->
+                                        val isCur = dr.id == activeProjectId
+                                        val effectiveLocked = dr.locked || sp.locked
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(if (isCur) p.activeFill else p.bg)
+                                                .border(1.dp, if (isCur) p.activeFill else p.border)
+                                                .clickable { onSwitchDrawing(dr.id) }
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "${if (effectiveLocked) "🔒 " else ""}${dIdx + 1}. ${dr.name}",
+                                                    color = if (isCur) p.activeInk else p.ink,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    "CT:${dr.ceilingHeightMm} · W:${dr.walls.size} · DẦM:${dr.beams.size} · ${String.format(Locale.US, "%.2f", dr.computeAreaSqm())}M²",
+                                                    color = if (isCur) p.activeInk.copy(alpha = 0.78f) else p.inkMuted,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 9.5.sp
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                MicroCompactTag(
+                                                    text = if (dr.locked) "🔒" else "🔓",
+                                                    active = dr.locked,
+                                                    p = p,
+                                                    accentActive = dr.locked
+                                                ) { onToggleDrawingLock(dr.id) }
+                                                MicroCompactTag("✕", false, p) {
+                                                    if (effectiveLocked || allDrawings.size <= 1) {
+                                                        onDeleteDrawing(dr.id) // triggers lock/min toast
+                                                    } else {
+                                                        confirmDeleteDrawing = dr
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // === SI-04: GOOGLE DRIVE CONTINUOUS BACKUP ===
+        item {
+            MicroSectionRule("SI-04", "Google Drive Continuous Backup", p)
             Column(modifier = Modifier.fillMaxWidth().background(p.surface).border(1.dp, p.border).padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text("STATUS: $cloudStatus", color = p.ink, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 if (googleAccount.signedIn) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -2855,107 +3790,38 @@ private fun DriveAndProjectsTab(
                                     .padding(8.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(df.name, color = p.ink, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("RESTORE ↓", color = p.ink, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 10.5.sp)
+                                Text(df.name, color = p.ink, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("RESTORE ↓", color = p.ink, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 10.sp)
                             }
                         }
                     }
                 } else {
                     Text(
-                        "ĐĂNG NHẬP BẰNG EMAIL GOOGLE + MẬT KHẨU SAO LƯU ĐỂ TỰ ĐỘNG ĐỒNG BỘ BẢN VẼ VÀO THƯ MỤC 'SIn Projects' TRÊN GOOGLE DRIVE.",
+                        "ĐĂNG NHẬP EMAIL GOOGLE + MẬT KHẨU SAO LƯU ĐỂ TỰ ĐỘNG ĐỒNG BỘ DỰ ÁN VÀO 'SIn Projects' TRÊN GOOGLE DRIVE.",
                         color = p.inkMuted,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp
                     )
-                    MicroTextInput(
-                        value = emailTxt,
-                        onValueChange = { emailTxt = it },
-                        placeholder = "EMAIL GOOGLE (VD: TENBAN@GMAIL.COM)...",
-                        p = p
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        MicroTextInput(
-                            value = passwordTxt,
-                            onValueChange = { passwordTxt = it },
-                            placeholder = "MẬT KHẨU SAO LƯU...",
-                            p = p,
-                            isPassword = !showPwd,
-                            modifier = Modifier.weight(1f)
-                        )
+                    MicroTextInput(value = emailTxt, onValueChange = { emailTxt = it }, placeholder = "EMAIL GOOGLE...", p = p)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        MicroTextInput(value = passwordTxt, onValueChange = { passwordTxt = it }, placeholder = "MẬT KHẨU SAO LƯU...", p = p, isPassword = !showPwd, modifier = Modifier.weight(1f))
                         MicroIndexTag(if (showPwd) "ẨN" else "HIỆN", false, p) { showPwd = !showPwd }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         MicroIndexTag("ĐĂNG NHẬP DRIVE", true, p, accentActive = true, modifier = Modifier.weight(1.25f)) {
                             onGoogleSignIn(scriptUrlTxt, emailTxt, passwordTxt)
                         }
-                        MicroIndexTag("SYNC PC DRIVE", false, p, modifier = Modifier.weight(1f), onClick = onSyncDriveNow)
+                        MicroIndexTag("SYNC PC DRIVE", false, p, modifier = Modifier.weight(1f), onClick = onSyncWorkspaceWithPc)
                     }
                     MicroStatusBracket("TÙY CHỈNH LINK SCRIPT (ĐÃ GẮN SẴN)", showAdvancedScript, p) { showAdvancedScript = !showAdvancedScript }
                     if (showAdvancedScript) {
-                        MicroTextInput(
-                            value = scriptUrlTxt,
-                            onValueChange = { scriptUrlTxt = it },
-                            placeholder = "LINK APPS SCRIPT (https://script.google.com/macros/s/.../exec)",
-                            p = p
-                        )
+                        MicroTextInput(value = scriptUrlTxt, onValueChange = { scriptUrlTxt = it }, placeholder = "LINK APPS SCRIPT...", p = p)
                     }
                 }
             }
         }
 
-        item {
-            MicroSectionRule("SI-04", "SIn Projects Index", p)
-            Column(modifier = Modifier.fillMaxWidth().background(p.surface).border(1.dp, p.border).padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    MicroTextInput(value = newProjName, onValueChange = { newProjName = it }, placeholder = "TÊN BẢN VẼ / PHÒNG MỚI...", p = p, modifier = Modifier.weight(1f))
-                    MicroIndexTag("+ TẠO", true, p) { onCreateProject(newProjName.trim()); newProjName = "" }
-                }
-                allProjects.forEachIndexed { idx, proj ->
-                    val isCur = proj.id == activeProjectId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (isCur) p.activeFill else p.inputBg)
-                            .border(1.dp, p.borderStrong)
-                            .clickable { onSwitchProject(proj.id) }
-                            .padding(9.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "P0${idx + 1} · ${proj.name}",
-                                color = if (isCur) p.activeInk else p.ink,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                "CT:${proj.ceilingHeightMm} · W:${proj.walls.size} · DẦM:${proj.beams.size} · ${String.format(Locale.US, "%.2f", proj.computeAreaSqm())}M²",
-                                color = if (isCur) p.activeInk.copy(alpha = 0.75f) else p.inkMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
-                            )
-                        }
-                        if (allProjects.size > 1) {
-                            Text(
-                                "[XÓA]",
-                                color = p.laserAccent,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.5.sp,
-                                modifier = Modifier.clickable { onDeleteProject(proj.id) }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
+        // === SI-05: GITHUB OTA UPDATE ===
         item {
             MicroSectionRule("SI-05", "GitHub OTA Update", p)
             Column(
@@ -2986,6 +3852,112 @@ private fun DriveAndProjectsTab(
         }
 
         item { Text(toastMsg, color = p.inkMuted, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) }
+    }
+
+    // Rename Survey Project Dialog
+    renamingProj?.let { rp ->
+        var editTxt by remember(rp.id) { mutableStateOf(rp.name) }
+        AlertDialog(
+            onDismissRequest = { renamingProj = null },
+            containerColor = p.bg,
+            shape = androidx.compose.ui.graphics.RectangleShape,
+            title = { Text("ĐỔI TÊN DỰ ÁN", color = p.ink, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+            text = { MicroTextInput(value = editTxt, onValueChange = { editTxt = it }, placeholder = "Tên dự án...", p = p) },
+            confirmButton = {
+                MicroIndexTag("LƯU", true, p) {
+                    if (editTxt.isNotBlank()) onRenameSurveyProject(rp.id, editTxt.trim())
+                    renamingProj = null
+                }
+            },
+            dismissButton = { MicroIndexTag("HỦY", false, p) { renamingProj = null } }
+        )
+    }
+
+    // Confirm Delete Survey Project Dialog
+    confirmDeleteProj?.let { dp ->
+        val cnt = allDrawings.count { it.projectId == dp.id }
+        AlertDialog(
+            onDismissRequest = { confirmDeleteProj = null },
+            containerColor = p.bg,
+            shape = androidx.compose.ui.graphics.RectangleShape,
+            title = { Text("XÓA DỰ ÁN?", color = p.laserAccent, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+            text = {
+                Text(
+                    "Xóa dự án '${dp.name}' cùng toàn bộ $cnt bản vẽ bên trong (và đồng bộ xóa sang PC)?",
+                    color = p.ink, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp
+                )
+            },
+            confirmButton = {
+                MicroIndexTag("XÓA DỰ ÁN", true, p, accentActive = true) {
+                    onDeleteSurveyProject(dp.id)
+                    confirmDeleteProj = null
+                }
+            },
+            dismissButton = { MicroIndexTag("HỦY", false, p) { confirmDeleteProj = null } }
+        )
+    }
+
+    // Confirm Delete Single Drawing Dialog
+    confirmDeleteDrawing?.let { dd ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteDrawing = null },
+            containerColor = p.bg,
+            shape = androidx.compose.ui.graphics.RectangleShape,
+            title = { Text("XÓA BẢN VẼ?", color = p.laserAccent, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+            text = {
+                Text(
+                    "Xóa bản vẽ lẻ '${dd.name}' khỏi dự án '${dd.projectName}'?",
+                    color = p.ink, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp
+                )
+            },
+            confirmButton = {
+                MicroIndexTag("XÓA", true, p, accentActive = true) {
+                    onDeleteDrawing(dd.id)
+                    confirmDeleteDrawing = null
+                }
+            },
+            dismissButton = { MicroIndexTag("HỦY", false, p) { confirmDeleteDrawing = null } }
+        )
+    }
+}
+
+@Composable
+private fun MicroCompactTag(
+    text: String,
+    active: Boolean,
+    p: SInPalette,
+    modifier: Modifier = Modifier,
+    accentActive: Boolean = false,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        active && accentActive -> p.laserAccent
+        active -> p.activeFill
+        else -> p.inputBg
+    }
+    val fg = when {
+        active && accentActive -> Color.White
+        active -> p.activeInk
+        else -> p.ink
+    }
+    val bdr = if (active) (if (accentActive) p.laserAccent else p.activeFill) else p.borderStrong
+    Box(
+        modifier = modifier
+            .background(bg)
+            .border(1.dp, bdr)
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

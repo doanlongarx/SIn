@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ble_nf274s import NF274SBleManager
 from hotkeys_win32 import DEFAULT_SHORTCUTS, GlobalHotkeyManager
 from lan_bridge import HTTP_PORT, UDP_DISCOVERY_PORT, get_local_lan_ip
+from project_store import SInProjectStore
 from sketchup_injector import (
     focus_sketchup_window,
     format_dimension,
@@ -36,7 +37,7 @@ from sketchup_injector import (
 )
 
 APP_NAME = "SIn"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 DEFAULT_GITHUB_REPO = "doanlongarx/SIn"
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SInLaser")
@@ -69,6 +70,8 @@ def load_config() -> Dict[str, Any]:
         "github_repo": DEFAULT_GITHUB_REPO,
         "shortcuts_enabled": True,
         "shortcuts": dict(DEFAULT_SHORTCUTS),
+        "auto_backup_project": True,
+        "active_pc_drawing_name": "BanDo_SketchUp",
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -423,6 +426,8 @@ class SInSketchUpService:
             on_state=self._on_ble_state,
             on_live_distance=self._on_ble_live_distance,
         )
+        self.store = SInProjectStore(LOCAL_PROJECTS_DIR, GDRIVE_PROJECTS_DIR)
+        self.active_pc_drawing_id = ""
         self.hotkeys = GlobalHotkeyManager(
             is_target_focused_fn=is_sketchup_focused,
             on_hotkey=self._on_global_hotkey,
@@ -561,9 +566,36 @@ class SInSketchUpService:
             if len(self.history) > 500:
                 self.history = self.history[-500:]
             auto_type = bool(self.cfg.get("auto_type", True))
+            auto_backup = bool(self.cfg.get("auto_backup_project", True))
+            hist_copy = list(self.history)
 
         if allow_auto_type and auto_type:
             self.type_into_sketchup(eff_mm, force=False)
+
+        if auto_backup:
+            threading.Thread(target=self._auto_backup_pc_session, args=(hist_copy,), daemon=True).start()
+
+    def _auto_backup_pc_session(self, hist_rows: List[Dict[str, Any]], explicit_name: Optional[str] = None, project_id: Optional[str] = None):
+        try:
+            pid = project_id or self.store.active_project_id
+            if not self.active_pc_drawing_id:
+                self.active_pc_drawing_id = f"pc-{int(time.time())}"
+            dname = (explicit_name or str(self.cfg.get("active_pc_drawing_name") or "BanDo_SketchUp")).strip() or "BanDo_SketchUp"
+            existing = self.store.get_drawing(self.active_pc_drawing_id)
+            drawing = {
+                "id": self.active_pc_drawing_id,
+                "projectId": pid,
+                "name": dname,
+                "ceilingHeightMm": int(existing.get("ceilingHeightMm", 3000)) if existing else 3000,
+                "walls": existing.get("walls", []) if existing else [],
+                "beams": existing.get("beams", []) if existing else [],
+                "measurements": hist_rows,
+                "source": "SketchUp PC",
+                "updatedAt": int(time.time() * 1000),
+            }
+            self.store.save_drawing(drawing)
+        except Exception:
+            pass
 
     def type_into_sketchup(self, mm: int, force: bool = False):
         with self.lock:
@@ -648,6 +680,10 @@ class SInSketchUpService:
                 "plan_seq": self.plan_seq,
                 "hotkey_seq": self.hotkey_seq,
                 "last_hotkey": self.last_hotkey,
+                "active_project_id": self.store.active_project_id,
+                "active_project_name": (self.store.projects.get(self.store.active_project_id) or {}).get("name", ""),
+                "project_count": len(self.store.projects),
+                "drawing_count": len(self.store.drawings),
                 "latest": latest,
                 "recent": self.history[-50:],
             }
@@ -710,6 +746,12 @@ class SInSketchUpService:
                 elif parsed.path == "/api/pending_plan":
                     with svc.lock:
                         self._send_json(200, {"ok": True, "plan_seq": svc.plan_seq, "plan": svc.latest_plan})
+                elif parsed.path == "/api/projects":
+                    qs = parse_qs(parsed.query)
+                    if qs.get("reload", ["0"])[0] in ("1", "true"):
+                        svc.store.reload_from_disk()
+                    full = qs.get("full", ["0"])[0] in ("1", "true")
+                    self._send_json(200, svc.store.get_workspace_payload(include_full_drawings=full))
                 elif parsed.path == "/api/update/check":
                     qs = parse_qs(parsed.query)
                     repo = (qs.get("repo", [None])[0] or svc.cfg.get("github_repo") or DEFAULT_GITHUB_REPO).strip()
@@ -772,25 +814,102 @@ class SInSketchUpService:
                     self._send_json(200, {"ok": True, "mm": int(round(float(mm)))})
 
                 elif self.path.startswith("/api/import_plan"):
-                    # Full 3D floorplan pushed from SIn Android -> SketchUp!
+                    # Full 3D/2D floorplan pushed from SIn Android -> SketchUp!
                     if not isinstance(data, dict) or "walls" not in data:
                         self._send_json(400, {"ok": False, "error": "invalid_plan"})
                         return
-                    paths = backup_plan_to_disk_and_drive(data)
+                    res_save = svc.store.save_drawing(data)
                     with svc.lock:
                         svc.plan_seq += 1
                         svc.latest_plan = data
                         pseq = svc.plan_seq
-                    svc._set_log(f"Nhận mặt bằng 3D '{data.get('name', 'SIn')}' ({len(data.get('walls', []))} tường, {len(data.get('beams', []))} dầm)")
-                    self._send_json(200, {"ok": True, "plan_seq": pseq, "saved": paths})
+                    svc._set_log(f"Nhận mặt bằng '{data.get('name', 'SIn')}' (Dự án: {res_save['drawing'].get('projectName', '')})")
+                    self._send_json(200, {"ok": True, "plan_seq": pseq, "saved": res_save.get("saved", {})})
 
                 elif self.path.startswith("/api/backup_plan"):
-                    # Continuous auto-backup from Android -> Google Drive mirror on PC
+                    # Continuous auto-backup from Android -> Project folder on PC & Google Drive
                     if not isinstance(data, dict):
                         self._send_json(400, {"ok": False, "error": "invalid_plan"})
                         return
-                    paths = backup_plan_to_disk_and_drive(data)
-                    self._send_json(200, {"ok": True, "saved": paths})
+                    res_save = svc.store.save_drawing(data)
+                    self._send_json(200, {"ok": True, "saved": res_save.get("saved", {})})
+
+                elif self.path.startswith("/api/projects/sync"):
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid_sync_payload"})
+                        return
+                    merged = svc.store.sync_merge(data)
+                    svc._set_log(f"Đồng bộ PC ↔ Android OK ({len(merged.get('projects', []))} dự án · {len(merged.get('drawings', []))} bản vẽ)")
+                    self._send_json(200, merged)
+
+                elif self.path.startswith("/api/projects/create"):
+                    res = svc.store.create_project(str(data.get("name") or ""))
+                    if res.get("ok"):
+                        svc._set_log(f"Tạo dự án mới: {res['project']['name']}")
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/projects/select"):
+                    res = svc.store.select_project(str(data.get("id") or ""))
+                    if res.get("ok"):
+                        svc.active_pc_drawing_id = ""
+                        svc._set_log(f"Chuyển dự án đang làm việc: {res['project']['name']}")
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/projects/update"):
+                    res = svc.store.update_project(
+                        str(data.get("id") or ""),
+                        name=data.get("name"),
+                        locked=data.get("locked") if "locked" in data else None,
+                    )
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/projects/delete"):
+                    res = svc.store.delete_project(str(data.get("id") or ""))
+                    if res.get("ok"):
+                        svc._set_log("Đã xóa dự án")
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/projects/backup_pc"):
+                    dname = str(data.get("name") or svc.cfg.get("active_pc_drawing_name") or "BanVe_SketchUp").strip()
+                    pid = str(data.get("projectId") or svc.store.active_project_id)
+                    if data.get("newSession"):
+                        svc.active_pc_drawing_id = f"pc-{int(time.time())}"
+                    with svc.lock:
+                        svc.cfg["active_pc_drawing_name"] = dname
+                        save_config(svc.cfg)
+                        hist_copy = list(svc.history)
+                    svc._auto_backup_pc_session(hist_copy, explicit_name=dname, project_id=pid)
+                    skp_targets = svc.store.get_skp_backup_targets(pid, dname)
+                    svc._set_log(f"Sao lưu '{dname}' vào dự án '{skp_targets['projectName']}'")
+                    self._send_json(200, {"ok": True, "targets": skp_targets, "drawingId": svc.active_pc_drawing_id})
+
+                elif self.path.startswith("/api/drawings/update"):
+                    res = svc.store.update_drawing(
+                        str(data.get("id") or ""),
+                        name=data.get("name"),
+                        locked=data.get("locked") if "locked" in data else None,
+                        project_id=data.get("projectId"),
+                    )
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/drawings/delete"):
+                    res = svc.store.delete_drawing(str(data.get("id") or ""))
+                    self._send_json(200, res)
+
+                elif self.path.startswith("/api/drawings/open"):
+                    did = str(data.get("id") or "")
+                    mode = str(data.get("mode") or "3d").lower()
+                    d = svc.store.get_drawing(did)
+                    if not d:
+                        self._send_json(404, {"ok": False, "error": "Không tìm thấy bản vẽ"})
+                        return
+                    plan_copy = dict(d)
+                    plan_copy["exportMode"] = mode
+                    with svc.lock:
+                        svc.plan_seq += 1
+                        svc.latest_plan = plan_copy
+                        pseq = svc.plan_seq
+                    self._send_json(200, {"ok": True, "plan_seq": pseq, "name": d.get("name", "")})
 
                 elif self.path.startswith("/api/command"):
                     cmd = str(data.get("cmd", "")).lower()
@@ -873,7 +992,7 @@ class SInSketchUpService:
 
                 elif self.path.startswith("/api/config"):
                     with svc.lock:
-                        for k in ("auto_type", "sketchup_only", "unit", "include_suffix", "decimal_comma", "press_enter", "mode", "offset_mm", "last_mac", "github_repo", "voice_vi", "voice_style", "voice_unit", "invert_basis", "shortcuts_enabled"):
+                        for k in ("auto_type", "sketchup_only", "unit", "include_suffix", "decimal_comma", "press_enter", "mode", "offset_mm", "last_mac", "github_repo", "voice_vi", "voice_style", "voice_unit", "invert_basis", "shortcuts_enabled", "auto_backup_project", "active_pc_drawing_name"):
                             if k in data:
                                 svc.cfg[k] = data[k]
                         if "shortcuts" in data and isinstance(data["shortcuts"], dict):

@@ -132,7 +132,7 @@ class GoogleDriveSyncManager(context: Context) {
      * Uploads or updates project JSON directly on Google Drive ("SIn Projects/<name>.sin.json").
      * Returns (success, driveFileId, statusMessage).
      */
-    suspend fun syncProjectToDrive(project: FloorPlanProject): Triple<Boolean, String, String> = withContext(Dispatchers.IO) {
+    suspend fun syncProjectToDrive(project: FloorPlanProject, projectLocked: Boolean = false): Triple<Boolean, String, String> = withContext(Dispatchers.IO) {
         val url = prefs.getString("script_url", "")?.trim().orEmpty().ifBlank { DEFAULT_SCRIPT_URL }
         val email = prefs.getString("email", "")?.trim() ?: ""
         val password = prefs.getString("script_password", "") ?: ""
@@ -141,14 +141,16 @@ class GoogleDriveSyncManager(context: Context) {
         }
 
         try {
-            val safeName = project.name.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "SIn_Project" } + ".sin.json"
+            val safeProj = project.projectName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "DuAn" }
+            val safeDraw = project.name.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "MatBang" }
+            val safeName = "${safeProj}__${safeDraw}__${project.id}.sin.json"
             val req = JSONObject().apply {
                 put("action", "save")
                 put("email", email)
                 put("password", password)
                 put("fileName", safeName)
                 put("fileId", project.driveFileId)
-                put("content", project.toJson().toString(2))
+                put("content", project.toJson(projectLocked).toString(2))
             }
             val resp = postAppsScriptJson(url, req)
             if (resp.optBoolean("ok", false)) {

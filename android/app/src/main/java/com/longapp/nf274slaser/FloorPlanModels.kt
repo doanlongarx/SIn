@@ -154,9 +154,45 @@ data class BeamElement(
     }
 }
 
+const val DEFAULT_SURVEY_PROJECT_ID = "default-proj"
+const val DEFAULT_SURVEY_PROJECT_NAME = "Dự án mặc định"
+
+data class SurveyProject(
+    val id: String = UUID.randomUUID().toString().take(10),
+    val name: String = DEFAULT_SURVEY_PROJECT_NAME,
+    val locked: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("locked", locked)
+        put("createdAt", createdAt)
+        put("updatedAt", updatedAt)
+    }
+
+    companion object {
+        fun fromJson(j: JSONObject): SurveyProject {
+            val now = System.currentTimeMillis()
+            val upd = j.optLong("updatedAt", now)
+            return SurveyProject(
+                id = j.optString("id", UUID.randomUUID().toString().take(10)).ifBlank { DEFAULT_SURVEY_PROJECT_ID },
+                name = j.optString("name", DEFAULT_SURVEY_PROJECT_NAME).ifBlank { DEFAULT_SURVEY_PROJECT_NAME },
+                locked = j.optBoolean("locked", false),
+                createdAt = j.optLong("createdAt", upd),
+                updatedAt = upd
+            )
+        }
+    }
+}
+
 data class FloorPlanProject(
     val id: String = UUID.randomUUID().toString().take(12),
+    val projectId: String = DEFAULT_SURVEY_PROJECT_ID,
+    val projectName: String = DEFAULT_SURVEY_PROJECT_NAME,
     val name: String = "Mặt bằng 1",
+    val locked: Boolean = false,
     val ceilingHeightMm: Int = 3000, // CT: Cao từ mặt đất tới trần
     val walls: List<WallSegment> = emptyList(),
     val beams: List<BeamElement> = emptyList(),
@@ -180,12 +216,17 @@ data class FloorPlanProject(
 
     fun measuredWallCount(): Int = walls.count { it.isMeasured }
 
-    fun toJson(): JSONObject = JSONObject().apply {
+    fun toJson(projectLocked: Boolean = false): JSONObject = JSONObject().apply {
         put("id", id)
+        put("projectId", projectId)
+        put("projectName", projectName)
+        put("projectLocked", projectLocked)
         put("name", name)
+        put("locked", locked)
         put("ceilingHeightMm", ceilingHeightMm)
         put("updatedAt", updatedAt)
         put("driveFileId", driveFileId)
+        put("source", "SIn Android")
         put("walls", JSONArray().apply { walls.forEach { put(it.toJson()) } })
         put("beams", JSONArray().apply { beams.forEach { put(it.toJson()) } })
     }
@@ -203,8 +244,11 @@ data class FloorPlanProject(
                 for (i in 0 until bArr.length()) bs.add(BeamElement.fromJson(bArr.getJSONObject(i)))
             }
             return FloorPlanProject(
-                id = j.optString("id", UUID.randomUUID().toString().take(12)),
-                name = j.optString("name", "Mặt bằng SIn"),
+                id = j.optString("id", UUID.randomUUID().toString().take(12)).ifBlank { UUID.randomUUID().toString().take(12) },
+                projectId = j.optString("projectId", DEFAULT_SURVEY_PROJECT_ID).ifBlank { DEFAULT_SURVEY_PROJECT_ID },
+                projectName = j.optString("projectName", DEFAULT_SURVEY_PROJECT_NAME).ifBlank { DEFAULT_SURVEY_PROJECT_NAME },
+                name = j.optString("name", "Mặt bằng SIn").ifBlank { "Mặt bằng SIn" },
+                locked = j.optBoolean("locked", false),
                 ceilingHeightMm = j.optInt("ceilingHeightMm", 3000),
                 walls = ws,
                 beams = bs,

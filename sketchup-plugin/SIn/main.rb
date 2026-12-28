@@ -1,4 +1,4 @@
-# SIn v4.1.0 — All-in-One SketchUp 2025 Plugin (Global Shortcuts + 2D/Z Nav Pad + 1-Click Blue Select + Locked NF-274S Engine)
+# SIn v4.2.0 — All-in-One SketchUp 2025 Plugin (Project-Based Backup & Bidirectional Android Sync + Global Shortcuts + Locked NF-274S Engine)
 require 'sketchup.rb'
 require 'json'
 require 'socket'
@@ -1066,6 +1066,34 @@ module SInLaserPlugin
     end
   end
 
+  def self.backup_skp_to_targets(local_path, gdrive_path)
+    model = Sketchup.active_model
+    return unless model
+    saved = []
+    [local_path, gdrive_path].each do |p|
+      next if p.nil? || p.to_s.strip.empty?
+      begin
+        dir = File.dirname(p)
+        Dir.mkdir(dir) unless Dir.exist?(dir)
+        if model.respond_to?(:save_copy)
+          model.save_copy(p)
+        else
+          model.save(p)
+        end
+        saved << p
+      rescue StandardError
+      end
+    end
+    update_dialog_status(saved.empty? ? 'ĐÃ LƯU BẢN ĐO JSON/CSV VÀO DỰ ÁN' : "✓ ĐÃ SAO LƯU .SKP + ĐO (#{saved.length} NƠI)")
+  end
+
+  def self.open_folder_in_explorer(dir_path)
+    return if dir_path.nil? || dir_path.to_s.strip.empty?
+    p = dir_path.to_s.tr('/', '\\')
+    UI.openURL("file:///#{p.tr('\\', '/')}") if Dir.exist?(p)
+  rescue StandardError
+  end
+
   def self.update_dialog_status(msg)
     return unless @dialog && @dialog.visible?
     @dialog.execute_script("if(window.setSuStatus) window.setSuStatus(#{msg.to_json});")
@@ -1108,6 +1136,8 @@ module SInLaserPlugin
     @dialog.add_action_callback('sync_edge_selection') { |_ctx| notify_edge_selection }
     @dialog.add_action_callback('focus_viewport') { |_ctx| focus_sketchup_viewport }
     @dialog.add_action_callback('new_survey_file') { |_ctx| new_survey_file }
+    @dialog.add_action_callback('backup_skp_targets') { |_ctx, lp, gp| backup_skp_to_targets(lp, gp) }
+    @dialog.add_action_callback('open_project_folder') { |_ctx, dir_path| open_folder_in_explorer(dir_path) }
     @dialog.add_action_callback('apply_edge_measure') do |_ctx, mm, keep_ortho, auto_scale, auto_dim, auto_next|
       apply_edge_measure(mm, keep_ortho, auto_scale, auto_dim, auto_next)
     end
@@ -1428,7 +1458,15 @@ module SInLaserPlugin
 
         .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
         .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
-        .tabs { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; margin: 10px 0 6px; }
+        .tabs { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 3px; margin: 10px 0 6px; }
+        .tabs button { padding: 5px 3px; font-size: 10px; }
+        .proj-card { border: 1px solid var(--strong); background: var(--input); margin-bottom: 7px; }
+        .proj-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 6px 7px; background: var(--surface); border-bottom: 1px solid var(--border); cursor: pointer; }
+        .proj-head.active-proj { background: var(--active-bg); color: var(--active-fg); }
+        .proj-body { padding: 5px 7px; }
+        .draw-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 10.5px; }
+        .draw-row:last-child { border-bottom: none; }
+        .lock-pill { font-size: 9.5px; padding: 1px 5px; border: 1px solid currentColor; }
         .pane { display: none; }
         .pane.active { display: block; }
 
@@ -1545,9 +1583,10 @@ module SInLaserPlugin
 
         <!-- INDEX TABS -->
         <div class="tabs">
-          <button id="t1" class="active" onclick="openTab(1)">A1 · VẼ & VCB</button>
-          <button id="t2" onclick="openTab(2)">B1 · LỊCH SỬ</button>
-          <button id="t3" onclick="openTab(3)">C1 · MOBILE</button>
+          <button id="t1" class="active" onclick="openTab(1)">A1 · VẼ</button>
+          <button id="t2" onclick="openTab(2)">B1 · ĐO</button>
+          <button id="t3" onclick="openTab(3)">C1 · DỰ ÁN</button>
+          <button id="t4" onclick="openTab(4)">D1 · SYNC</button>
         </div>
 
         <!-- TAB A1: DRAFT 2D EDGE-ASSIGN + VCB + DIRECT RUBY GEOMETRY -->
@@ -1714,10 +1753,39 @@ module SInLaserPlugin
           <div id="histList" class="hist mono"></div>
         </div>
 
-        <!-- TAB C1: SIN MOBILE SYNC -->
+        <!-- TAB C1: PROJECT-BASED BACKUP & SYNCED PROJECT MANAGER -->
         <div id="p3" class="pane">
           <div class="sec-rule">
             <span class="sec-code mono">SI-05</span>
+            <span class="sec-title">Sao Lưu & Quản Lý Theo Dự Án</span>
+          </div>
+          <div class="readout-box" style="padding:7px 9px;margin-bottom:7px;border-color:var(--strong);">
+            <div class="flex" style="margin-bottom:4px;">
+              <span id="activeProjBanner" class="mono" style="font-size:11px;font-weight:700;">📁 DỰ ÁN: ...</span>
+              <button class="xs" onclick="reloadProjects(true)">↻ LÀM MỚI</button>
+            </div>
+            <div class="flex" style="margin-bottom:5px;">
+              <input type="text" id="pcDrawName" value="BanVe_SketchUp" placeholder="Tên bản vẽ SketchUp..." style="flex:1;" onchange="savePcDrawName()">
+              <button class="xs active" onclick="backupSketchUpToProject()">💾 LƯU .SKP+ĐO</button>
+            </div>
+            <div class="flex">
+              <div id="brAutoBackupProj" class="bracket" onclick="toggleBracket('autoBackupProj')"><span class="bracket-box">[x]</span> TỰ SAO LƯU THEO DỰ ÁN</div>
+              <button class="xs" onclick="openActiveProjFolder()">📂 THƯ MỤC</button>
+            </div>
+            <div id="projPathHint" class="sub mono" style="margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+          </div>
+
+          <div class="flex" style="margin-bottom:7px;">
+            <input type="text" id="newProjInput" placeholder="Tên dự án mới (vd: Căn hộ 1204)..." style="flex:1;">
+            <button class="xs active" onclick="createProjectPc()">+ TẠO DỰ ÁN</button>
+          </div>
+          <div id="projListBox" class="mono" style="max-height:290px;overflow-y:auto;"></div>
+        </div>
+
+        <!-- TAB D1: SIN MOBILE SYNC & GITHUB OTA -->
+        <div id="p4" class="pane">
+          <div class="sec-rule">
+            <span class="sec-code mono">SI-06</span>
             <span class="sec-title">SIn Mobile & Drive Sync</span>
           </div>
           <div id="lanIpBox" class="ip-box mono">127.0.0.1:47835</div>
@@ -1725,15 +1793,15 @@ module SInLaserPlugin
           <div class="sub mono" style="line-height:1.65;">
             [1] MỞ APP <b>SIn</b> TRÊN ĐIỆN THOẠI (CÙNG WI-FI).<br>
             [2] BẤM <b>TÌM PC</b> ĐỂ KẾT NỐI ĐỊA CHỈ TRÊN.<br>
-            [3] CHỌN ĐẨY 2D HOẶC 3D: TỰ TẠO GROUP CHUẨN (<b>SIn_Tuong</b> LIỀN MẠCH · <b>SIn_San</b> · <b>SIn_Tran</b> · <b>SIn_Dam</b> · <b>SIn_Lines</b>).
+            [3] MỌI DỰ ÁN, BẢN VẼ & TRẠNG THÁI KHÓA TỰ ĐỘNG ĐỒNG BỘ 2 CHIỀU GIỮA ANDROID ↔ PC ↔ GOOGLE DRIVE.
           </div>
 
           <div class="sec-rule">
-            <span class="sec-code mono">SI-06</span>
+            <span class="sec-code mono">SI-07</span>
             <span class="sec-title">GitHub OTA Update</span>
           </div>
           <div class="flex" style="margin-bottom:6px;">
-            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.1.0</span>
+            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.2.0</span>
             <button class="xs active" onclick="checkGitHubUpdate(false)">KIỂM TRA UPDATE</button>
           </div>
           <div class="flex" style="margin-bottom:6px;">
@@ -1746,8 +1814,8 @@ module SInLaserPlugin
         </div>
 
         <div class="footer mono">
-          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.1.0</span>
-          <span id="updBadge" style="cursor:pointer;" onclick="openTab(3)">SIn. v4.1.0</span>
+          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.2.0</span>
+          <span id="updBadge" style="cursor:pointer;" onclick="openTab(4)">SIn. v4.2.0</span>
         </div>
 
         <!-- FLOATING SYNCHRONIZED KEYBOARD PRESS HUD -->
@@ -1784,8 +1852,11 @@ module SInLaserPlugin
         let voiceStyle = 'mm', invertBasis = false, ttsAudio = null, ttsBlobUrl = null, ttsAbort = null, isContinuous = false, isSingleBusy = false, liveMm = 0, speakGen = 0;
         let state = {
           autoType: true, pressEnter: true, suffix: false, comma: false, autoDraw: false, voiceVi: true, voiceUnit: true,
-          draftEdgeMode: true, draftKeepOrtho: true, draftAutoScale: true, draftAutoDim: true, draftAutoNext: false
+          draftEdgeMode: true, draftKeepOrtho: true, draftAutoScale: true, draftAutoDim: true, draftAutoNext: false,
+          autoBackupProj: true
         };
+        let workspaceData = { activeProjectId: '', activeProjectDir: '', activeGdriveDir: '', projects: [], drawings: [] };
+        let lastProjRefreshSig = '';
         let selectedEdgeInfo = { hasEdge: false };
         let lastSentAutoType = null;
         let pendingDownloadUrl = '';
@@ -2166,10 +2237,186 @@ module SInLaserPlugin
         } catch (e) {}
 
         function openTab(n) {
-          [1,2,3].forEach(i => {
-            document.getElementById('t'+i).classList.toggle('active', i===n);
-            document.getElementById('p'+i).classList.toggle('active', i===n);
+          [1,2,3,4].forEach(i => {
+            const tb = document.getElementById('t'+i);
+            const pn = document.getElementById('p'+i);
+            if (tb) tb.classList.toggle('active', i===n);
+            if (pn) pn.classList.toggle('active', i===n);
           });
+          if (n === 3) reloadProjects(false);
+        }
+
+        function escHtml(s) {
+          return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+        }
+
+        async function reloadProjects(forceDisk) {
+          try {
+            const r = await fetch(API + '/api/projects' + (forceDisk ? '?reload=1' : ''), { cache: 'no-store' });
+            const d = await r.json();
+            if (d && d.ok) {
+              workspaceData = d;
+              renderProjectsUi();
+            }
+          } catch (e) {}
+        }
+
+        function renderProjectsUi() {
+          const projs = workspaceData.projects || [];
+          const draws = workspaceData.drawings || [];
+          const activeId = workspaceData.activeProjectId || '';
+          const activeProj = projs.find(p => p.id === activeId) || projs[0];
+          const bEl = document.getElementById('activeProjBanner');
+          if (bEl) bEl.textContent = activeProj ? ('📁 ' + activeProj.name + (activeProj.locked ? ' 🔒' : '')) : '📁 DỰ ÁN';
+          const pHint = document.getElementById('projPathHint');
+          if (pHint) {
+            pHint.textContent = workspaceData.activeGdriveDir
+              ? ('DRIVE: ' + workspaceData.activeGdriveDir)
+              : ('LOCAL: ' + (workspaceData.activeProjectDir || ''));
+          }
+          const box = document.getElementById('projListBox');
+          if (!box) return;
+          if (projs.length === 0) {
+            box.innerHTML = '<div class="sub" style="padding:8px;">CHƯA CÓ DỰ ÁN</div>';
+            return;
+          }
+          let html = '';
+          projs.forEach(p => {
+            const isAct = p.id === activeId;
+            const childDraws = draws.filter(x => x.projectId === p.id);
+            const hasLockedChild = childDraws.some(x => x.locked);
+            const canDelProj = !p.locked && !hasLockedChild && projs.length > 1;
+            html += `<div class="proj-card">
+              <div class="proj-head ${isAct ? 'active-proj' : ''}" onclick="selectProjectPc('${p.id}')">
+                <span style="font-weight:700;font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isAct ? '▶ ' : '📁 '}${escHtml(p.name)} (${childDraws.length})</span>
+                <div class="row" style="gap:3px;" onclick="event.stopPropagation()">
+                  <button class="xs" onclick="toggleProjectLockPc('${p.id}', ${!p.locked})" title="${p.locked ? 'Mở khóa dự án' : 'Khóa chống xóa dự án'}">${p.locked ? '🔒' : '🔓'}</button>
+                  <button class="xs" onclick="renameProjectPc('${p.id}', '${escHtml(p.name).replace(/'/g, '&#39;')}')" title="Đổi tên dự án">✎</button>
+                  <button class="xs" ${canDelProj ? '' : 'disabled'} onclick="deleteProjectPc('${p.id}', '${escHtml(p.name).replace(/'/g, '&#39;')}')" title="${p.locked || hasLockedChild ? 'Đang khóa chống xóa' : 'Xóa dự án'}">✕</button>
+                </div>
+              </div>
+              <div class="proj-body">`;
+            if (childDraws.length === 0) {
+              html += `<div class="sub" style="font-size:10px;">Chưa có bản đo/bản vẽ trong dự án này</div>`;
+            } else {
+              childDraws.forEach(dr => {
+                const locked = !!(dr.locked || p.locked);
+                const meta = dr.wallCount > 0 ? (`${dr.wallCount}W · CT:${dr.ceilingHeightMm}`) : (`${dr.measureCount || 0} số đo`);
+                html += `<div class="draw-row">
+                  <div style="flex:1;overflow:hidden;">
+                    <div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${dr.locked ? '🔒 ' : ''}${escHtml(dr.name)}</div>
+                    <div class="sub" style="font-size:9.5px;">${meta} · ${escHtml(dr.source || 'SIn')}</div>
+                  </div>
+                  <div class="row" style="gap:3px;">
+                    ${dr.wallCount > 0 ? `<button class="xs active" onclick="openDrawingInSu('${dr.id}','3d')">3D</button><button class="xs" onclick="openDrawingInSu('${dr.id}','2d')">2D</button>` : ''}
+                    <button class="xs" onclick="toggleDrawingLockPc('${dr.id}', ${!dr.locked})" title="${dr.locked ? 'Mở khóa bản vẽ' : 'Khóa chống xóa bản vẽ'}">${dr.locked ? '🔒' : '🔓'}</button>
+                    <button class="xs" ${locked ? 'disabled' : ''} onclick="deleteDrawingPc('${dr.id}', '${escHtml(dr.name).replace(/'/g, '&#39;')}')" title="${locked ? 'Đang khóa chống xóa' : 'Xóa bản vẽ lẻ'}">✕</button>
+                  </div>
+                </div>`;
+              });
+            }
+            html += `</div></div>`;
+          });
+          box.innerHTML = html;
+        }
+
+        async function createProjectPc() {
+          const inp = document.getElementById('newProjInput');
+          const name = (inp.value || '').trim();
+          if (!name) return;
+          inp.value = '';
+          const r = await fetch(API + '/api/projects/create', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name })
+          });
+          const d = await r.json();
+          if (d.ok) setSuStatus('✓ ĐÃ TẠO DỰ ÁN: ' + d.project.name);
+          reloadProjects(false);
+        }
+
+        async function selectProjectPc(id) {
+          await fetch(API + '/api/projects/select', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+          });
+          reloadProjects(false);
+        }
+
+        async function toggleProjectLockPc(id, locked) {
+          await fetch(API + '/api/projects/update', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, locked })
+          });
+          setSuStatus(locked ? '🔒 ĐÃ KHÓA DỰ ÁN CHỐNG XÓA' : '🔓 ĐÃ MỞ KHÓA DỰ ÁN');
+          reloadProjects(false);
+        }
+
+        async function renameProjectPc(id, oldName) {
+          const nn = prompt('Đổi tên dự án:', oldName);
+          if (!nn || !nn.trim()) return;
+          await fetch(API + '/api/projects/update', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, name: nn.trim() })
+          });
+          reloadProjects(false);
+        }
+
+        async function deleteProjectPc(id, name) {
+          if (!confirm('Xóa dự án "' + name + '" và toàn bộ bản vẽ không khóa bên trong?')) return;
+          const r = await fetch(API + '/api/projects/delete', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+          });
+          const d = await r.json();
+          if (!d.ok) alert(d.error || 'Không thể xóa dự án đang khóa!');
+          reloadProjects(false);
+        }
+
+        async function toggleDrawingLockPc(id, locked) {
+          await fetch(API + '/api/drawings/update', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, locked })
+          });
+          setSuStatus(locked ? '🔒 ĐÃ KHÓA BẢN VẼ' : '🔓 ĐÃ MỞ KHÓA BẢN VẼ');
+          reloadProjects(false);
+        }
+
+        async function deleteDrawingPc(id, name) {
+          if (!confirm('Xóa bản vẽ "' + name + '"?')) return;
+          const r = await fetch(API + '/api/drawings/delete', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+          });
+          const d = await r.json();
+          if (!d.ok) alert(d.error || 'Bản vẽ đang khóa!');
+          reloadProjects(false);
+        }
+
+        async function openDrawingInSu(id, mode) {
+          const r = await fetch(API + '/api/drawings/open', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, mode })
+          });
+          const d = await r.json();
+          if (d.ok) setSuStatus('ĐANG DỰNG ' + mode.toUpperCase() + ': ' + d.name);
+        }
+
+        function savePcDrawName() {
+          const nm = (document.getElementById('pcDrawName').value || 'BanVe_SketchUp').trim();
+          fetch(API + '/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active_pc_drawing_name: nm })
+          }).catch(() => {});
+        }
+
+        async function backupSketchUpToProject() {
+          const nm = (document.getElementById('pcDrawName').value || 'BanVe_SketchUp').trim();
+          const r = await fetch(API + '/api/projects/backup_pc', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: nm, projectId: workspaceData.activeProjectId })
+          });
+          const d = await r.json();
+          if (d.ok && d.targets) {
+            sketchup.backup_skp_targets(d.targets.local || '', d.targets.gdrive || '');
+            reloadProjects(false);
+          }
+        }
+
+        function openActiveProjFolder() {
+          const dir = workspaceData.activeGdriveDir || workspaceData.activeProjectDir || '';
+          if (dir) sketchup.open_project_folder(dir);
         }
         function setSuStatus(s) { document.getElementById('status').textContent = s; }
 
@@ -2186,7 +2433,8 @@ module SInLaserPlugin
             ['brDraftOrtho', state.draftKeepOrtho],
             ['brDraftScale', state.draftAutoScale],
             ['brDraftDim', state.draftAutoDim],
-            ['brDraftNext', state.draftAutoNext]
+            ['brDraftNext', state.draftAutoNext],
+            ['brAutoBackupProj', state.autoBackupProj]
           ];
           map.forEach(([id, val]) => {
             const el = document.getElementById(id);
@@ -2380,6 +2628,7 @@ module SInLaserPlugin
               press_enter: state.pressEnter, include_suffix: state.suffix,
               decimal_comma: state.comma,
               voice_vi: state.voiceVi, voice_style: voiceStyle, voice_unit: state.voiceUnit, invert_basis: invertBasis,
+              auto_backup_project: state.autoBackupProj,
               offset_mm: parseInt(document.getElementById('cfgOffset').value || '0', 10) || 0,
               label: document.getElementById('lblInput').value || ''
             })
@@ -2612,6 +2861,8 @@ module SInLaserPlugin
               state.comma = !!d.config.decimal_comma;
               state.voiceVi = d.config.voice_vi !== false;
               state.voiceUnit = d.config.voice_unit !== false;
+              state.autoBackupProj = d.config.auto_backup_project !== false;
+              if (d.config.active_pc_drawing_name) document.getElementById('pcDrawName').value = d.config.active_pc_drawing_name;
               voiceStyle = d.config.voice_style || 'mm';
               invertBasis = !!d.config.invert_basis;
               ['mm','natural','decimal'].forEach(k => document.getElementById('vs_'+k).classList.toggle('active', k===voiceStyle));
@@ -2639,6 +2890,12 @@ module SInLaserPlugin
               } else {
                 lastHotkeySeq = d.last_hotkey.seq;
               }
+            }
+
+            const projSig = (d.active_project_id || '') + ':' + (d.project_count || 0) + ':' + (d.drawing_count || 0);
+            if (projSig !== lastProjRefreshSig) {
+              lastProjRefreshSig = projSig;
+              reloadProjects(false);
             }
 
             if (d.plan_seq && d.plan_seq !== lastPlanSeq) {

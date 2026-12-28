@@ -12,8 +12,8 @@ android {
         applicationId = "com.longapp.nf274slaser"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "4.1.0"
+        versionCode = 22
+        versionName = "4.2.0"
     }
 
     buildTypes {
