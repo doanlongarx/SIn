@@ -2,14 +2,18 @@ package com.longapp.nf274slaser
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +41,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -51,6 +56,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -167,8 +174,31 @@ class MainActivity : ComponentActivity() {
     private fun isParentProjectLocked(projectId: String): Boolean =
         surveyProjectsState.find { it.id == projectId }?.locked == true
 
+    private fun applyHideStatusBar() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = lp
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyHideStatusBar()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyHideStatusBar()
 
         // Disable Xiaomi MIUI / HyperOS Auto Force Dark on the window hierarchy so Light theme ink is never inverted to white
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1372,6 +1402,67 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun rememberPhoneClockAndBattery(): Triple<String, Int, Boolean> {
+    val context = LocalContext.current
+    val fmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    fun readBattery(intent: Intent?): Pair<Int, Boolean> {
+        if (intent == null) return Pair(100, false)
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val pct = if (level >= 0) ((level * 100f) / scale).roundToInt().coerceIn(0, 100) else 100
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        return Pair(pct, charging)
+    }
+
+    val initBat = remember {
+        val sticky = try { context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Exception) { null }
+        readBattery(sticky)
+    }
+    var timeStr by remember { mutableStateOf(fmt.format(Date())) }
+    var pct by remember { mutableStateOf(initBat.first) }
+    var charging by remember { mutableStateOf(initBat.second) }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        val (p, c) = readBattery(intent)
+                        pct = p
+                        charging = c
+                    }
+                    Intent.ACTION_TIME_TICK,
+                    Intent.ACTION_TIME_CHANGED,
+                    Intent.ACTION_TIMEZONE_CHANGED -> {
+                        timeStr = fmt.format(Date())
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, filter)
+            }
+        } catch (_: Exception) {}
+        onDispose {
+            try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
+        }
+    }
+    return Triple(timeStr, pct, charging)
+}
+
+@Composable
 private fun SInWireLogo(p: SInPalette, modifier: Modifier = Modifier, sizeDp: Dp = 22.dp) {
     Canvas(modifier = modifier.size(sizeDp)) {
         val w = size.width; val h = size.height
@@ -1546,15 +1637,19 @@ private fun SInAppRoot(
         if (actWindow != null) {
             val isLight = palette.mode == SInThemeMode.LIGHT
             @Suppress("DEPRECATION")
-            actWindow.statusBarColor = palette.bg.toArgb()
+            actWindow.statusBarColor = android.graphics.Color.TRANSPARENT
             @Suppress("DEPRECATION")
             actWindow.navigationBarColor = palette.bg.toArgb()
             WindowCompat.getInsetsController(actWindow, view).apply {
                 isAppearanceLightStatusBars = isLight
                 isAppearanceLightNavigationBars = isLight
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.statusBars())
             }
         }
     }
+
+    val (phoneTime, batteryPct, isCharging) = rememberPhoneClockAndBattery()
 
     val colorScheme = remember(palette.mode) {
         if (palette.mode == SInThemeMode.LIGHT) {
@@ -1579,22 +1674,26 @@ private fun SInAppRoot(
     }
 
     val isCurLocked = project.locked || activeSurveyProject.locked
+    val subtleStatusGray = when (palette.mode) {
+        SInThemeMode.LIGHT -> Color(0xFF9E9E96)
+        SInThemeMode.DARK -> Color(0xFF7A7E85)
+        SInThemeMode.BLUEPRINT -> Color(0xFF93B3DE)
+    }
 
     MaterialTheme(colorScheme = colorScheme) {
     Surface(modifier = Modifier.fillMaxSize(), color = palette.bg, contentColor = palette.ink) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // === ULTRA-COMPACT SINGLE-ROW SWISS MASTHEAD (Maximizes Canvas Height!) ===
+            // === ULTRA-COMPACT SINGLE-ROW SWISS MASTHEAD (Status bar hidden, mini clock/battery beside logo!) ===
             if (!(activeTab == 0 && canvasFullscreen)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.bg)
-                        .padding(horizontal = 8.dp, vertical = if (isLandscape) 3.dp else 4.dp),
+                        .padding(horizontal = 10.dp, vertical = if (isLandscape) 3.dp else 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1603,10 +1702,34 @@ private fun SInAppRoot(
                         modifier = Modifier.weight(1f).clickable { showRenameDialog = true }
                     ) {
                         SInWireLogo(palette, sizeDp = 19.dp)
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text("SIn", color = palette.ink, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
                         Text(".", color = palette.laserAccent, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                         Spacer(Modifier.width(5.dp))
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
+                            horizontalAlignment = Alignment.Start
+                        ) {
+                            Text(
+                                text = phoneTime,
+                                color = subtleStatusGray,
+                                fontSize = 8.sp,
+                                lineHeight = 9.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = if (isCharging) "⚡${batteryPct}%" else "${batteryPct}%",
+                                color = subtleStatusGray,
+                                fontSize = 8.sp,
+                                lineHeight = 9.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             "${if (isCurLocked) "🔒" else ""}${activeSurveyProject.name} › ${project.name}",
                             color = palette.inkMuted,
