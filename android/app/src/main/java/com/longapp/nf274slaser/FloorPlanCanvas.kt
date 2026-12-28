@@ -5,8 +5,11 @@ import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -21,6 +24,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -82,7 +86,7 @@ fun FloorPlanCanvas(
         val minY = ys.min(); val maxY = ys.max()
         val spanX = max(1200f, maxX - minX)
         val spanY = max(1200f, maxY - minY)
-        scale = min((canvasSize.width * 0.72f) / spanX, (canvasSize.height * 0.72f) / spanY).coerceIn(0.012f, 0.35f)
+        scale = min((canvasSize.width * 0.72f) / spanX, (canvasSize.height * 0.72f) / spanY).coerceIn(0.008f, 0.60f)
         pan = Offset(-((minX + maxX) / 2f) * scale, ((minY + maxY) / 2f) * scale)
     }
 
@@ -124,173 +128,233 @@ fun FloorPlanCanvas(
             .background(palette.canvasBg)
             .border(1.dp, palette.borderStrong)
     ) {
+        fun handleCanvasTap(tap: Offset) {
+            val wPt = screenToWorld(tap.x, tap.y)
+            val hitRadiusMm = (26f / scale).coerceAtLeast(160f)
+
+            // === MODE 1: BOLDR FINGER SKETCH (TAP CORNERS -> AUTO-STRAIGHTEN H/V -> MAGNETIC CLOSE) ===
+            if (latestMode == CanvasInteractionMode.SKETCH) {
+                val walls = latestProject.walls
+                val openStart = currentOpenChainStart(walls)
+                val activeAnchor: Offset? = when {
+                    openStart != null -> Offset(walls.last().x2, walls.last().y2)
+                    latestPin != null -> latestPin
+                    else -> null
+                }
+
+                if (activeAnchor == null) {
+                    val sx = (wPt.x / 100f).roundToInt() * 100f
+                    val sy = (wPt.y / 100f).roundToInt() * 100f
+                    onSketchTapWorld(sx, sy, false)
+                    return
+                }
+
+                if (walls.size >= 2 && openStart != null) {
+                    val startScr = worldToScreen(openStart.x, openStart.y)
+                    val pxDist = hypot((tap.x - startScr.x).toDouble(), (tap.y - startScr.y).toDouble())
+                    if (pxDist <= 48.0) {
+                        onSketchTapWorld(openStart.x, openStart.y, true)
+                        return
+                    }
+                }
+
+                val dx = wPt.x - activeAnchor.x
+                val dy = wPt.y - activeAnchor.y
+                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (dist < 100f) return
+
+                var nx = (wPt.x / 100f).roundToInt() * 100f
+                var ny = (wPt.y / 100f).roundToInt() * 100f
+
+                if (latestSnap) {
+                    var deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                    if (deg < 0f) deg += 360f
+                    when {
+                        deg <= 24f || deg >= 336f || abs(deg - 180f) <= 24f -> {
+                            ny = activeAnchor.y
+                            if (openStart != null && abs(nx - openStart.x) <= max(240f, 22f / scale)) {
+                                nx = openStart.x
+                            }
+                        }
+                        abs(deg - 90f) <= 24f || abs(deg - 270f) <= 24f -> {
+                            nx = activeAnchor.x
+                            if (openStart != null && abs(ny - openStart.y) <= max(240f, 22f / scale)) {
+                                ny = openStart.y
+                            }
+                        }
+                        else -> {
+                            val snappedDeg = ((deg / 45f).roundToInt() * 45f) % 360f
+                            val rad = Math.toRadians(snappedDeg.toDouble())
+                            val snappedLen = (dist / 100f).roundToInt() * 100f
+                            nx = activeAnchor.x + (cos(rad) * snappedLen).toFloat()
+                            ny = activeAnchor.y + (sin(rad) * snappedLen).toFloat()
+                        }
+                    }
+                }
+                onSketchTapWorld(nx, ny, false)
+                return
+            }
+
+            // === MODE 2 & 3 (ASSIGN / AIM): HIT-TEST BEAMS & WALLS FIRST ===
+            var hitBeam: BeamElement? = null
+            for (b in latestProject.beams.reversed()) {
+                val rad = Math.toRadians(-b.angleDeg.toDouble())
+                val dx = wPt.x - b.cx
+                val dy = wPt.y - b.cy
+                val lx = (dx * cos(rad) - dy * sin(rad)).toFloat()
+                val ly = (dx * sin(rad) + dy * cos(rad)).toFloat()
+                if (abs(lx) <= b.lengthMm / 2f + hitRadiusMm * 0.5f &&
+                    abs(ly) <= b.widthMm / 2f + hitRadiusMm * 0.75f
+                ) {
+                    hitBeam = b
+                    break
+                }
+            }
+            if (hitBeam != null) {
+                onSelectWall(null)
+                onSelectBeam(hitBeam.id)
+                return
+            }
+
+            var bestWall: WallSegment? = null
+            var bestDist = hitRadiusMm
+            for (w in latestProject.walls) {
+                val d = distPointToSegment(wPt.x, wPt.y, w.x1, w.y1, w.x2, w.y2)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestWall = w
+                }
+            }
+            if (bestWall != null) {
+                onSelectBeam(null)
+                onSelectWall(bestWall.id)
+                return
+            }
+
+            if (latestSelectedWall != null || latestSelectedBeam != null) {
+                onSelectWall(null)
+                onSelectBeam(null)
+            }
+
+            if (latestMode == CanvasInteractionMode.AIM) {
+                val dx = wPt.x - latestStartPt.x
+                val dy = wPt.y - latestStartPt.y
+                if (hypot(dx.toDouble(), dy.toDouble()) > 30.0) {
+                    var deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                    if (deg < 0f) deg += 360f
+                    deg = if (latestSnap) ((deg / 45f).roundToInt() * 45f) % 360f else deg.roundToInt().toFloat() % 360f
+                    onAimDirectionDeg(deg)
+                }
+            }
+        }
+
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectTapGestures { tap ->
-                        val wPt = screenToWorld(tap.x, tap.y)
-                        val hitRadiusMm = (26f / scale).coerceAtLeast(160f)
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = firstDown.position
+                        var wasMultiTouch = false
+                        var movedBeyondSlop = false
+                        var prevSinglePos = downPos
 
-                        // === MODE 1: BOLDR FINGER SKETCH (TAP CORNERS -> AUTO-STRAIGHTEN H/V -> MAGNETIC CLOSE) ===
-                        if (latestMode == CanvasInteractionMode.SKETCH) {
-                            val walls = latestProject.walls
-                            val openStart = currentOpenChainStart(walls)
-                            val activeAnchor: Offset? = when {
-                                openStart != null -> Offset(walls.last().x2, walls.last().y2)
-                                latestPin != null -> latestPin
-                                else -> null
-                            }
+                        // Check if starting a 1-finger drag on the currently selected beam
+                        val startWorld = screenToWorld(downPos.x, downPos.y)
+                        val selBeam = latestProject.beams.find { it.id == latestSelectedBeam }
+                        var activeBeamDrag: String? = if (selBeam != null) {
+                            val d = hypot((startWorld.x - selBeam.cx).toDouble(), (startWorld.y - selBeam.cy).toDouble()).toFloat()
+                            if (d <= max(selBeam.lengthMm / 2f, 400f) + 380f) selBeam.id else null
+                        } else null
+                        draggingBeamId = activeBeamDrag
 
-                            if (activeAnchor == null) {
-                                // Place starting corner pin snapped to 100mm grid
-                                val sx = (wPt.x / 100f).roundToInt() * 100f
-                                val sy = (wPt.y / 100f).roundToInt() * 100f
-                                onSketchTapWorld(sx, sy, false)
-                                return@detectTapGestures
-                            }
-
-                            // 1) Magnetic Close-Loop Snap onto Corner 1 when >= 2 walls exist!
-                            if (walls.size >= 2 && openStart != null) {
-                                val startScr = worldToScreen(openStart.x, openStart.y)
-                                val pxDist = hypot((tap.x - startScr.x).toDouble(), (tap.y - startScr.y).toDouble())
-                                if (pxDist <= 48.0) {
-                                    onSketchTapWorld(openStart.x, openStart.y, true)
-                                    return@detectTapGestures
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressedChanges = event.changes.filter { it.pressed }
+                            if (pressedChanges.isEmpty()) {
+                                // All fingers lifted
+                                draggingBeamId = null
+                                if (!wasMultiTouch && !movedBeyondSlop) {
+                                    handleCanvasTap(downPos)
                                 }
-                            }
-
-                            // 2) Draw next rough draft wall segment with automatic H / V / 45° snapping
-                            val dx = wPt.x - activeAnchor.x
-                            val dy = wPt.y - activeAnchor.y
-                            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                            if (dist < 100f) return@detectTapGestures
-
-                            var nx = (wPt.x / 100f).roundToInt() * 100f
-                            var ny = (wPt.y / 100f).roundToInt() * 100f
-
-                            if (latestSnap) {
-                                var deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                                if (deg < 0f) deg += 360f
-                                // Strong H/V snap within +/- 24 degrees (BOLDR-style crisp orthogonal sketch)
-                                when {
-                                    deg <= 24f || deg >= 336f || abs(deg - 180f) <= 24f -> {
-                                        ny = activeAnchor.y
-                                        // Magnetic X alignment with Corner 1 so next wall closes a perfect 90° box!
-                                        if (openStart != null && abs(nx - openStart.x) <= max(240f, 22f / scale)) {
-                                            nx = openStart.x
-                                        }
-                                    }
-                                    abs(deg - 90f) <= 24f || abs(deg - 270f) <= 24f -> {
-                                        nx = activeAnchor.x
-                                        // Magnetic Y alignment with Corner 1!
-                                        if (openStart != null && abs(ny - openStart.y) <= max(240f, 22f / scale)) {
-                                            ny = openStart.y
-                                        }
-                                    }
-                                    else -> {
-                                        val snappedDeg = ((deg / 45f).roundToInt() * 45f) % 360f
-                                        val rad = Math.toRadians(snappedDeg.toDouble())
-                                        val snappedLen = (dist / 100f).roundToInt() * 100f
-                                        nx = activeAnchor.x + (cos(rad) * snappedLen).toFloat()
-                                        ny = activeAnchor.y + (sin(rad) * snappedLen).toFloat()
-                                    }
-                                }
-                            }
-                            onSketchTapWorld(nx, ny, false)
-                            return@detectTapGestures
-                        }
-
-                        // === MODE 2 & 3 (ASSIGN / AIM): HIT-TEST BEAMS & WALLS FIRST ===
-                        var hitBeam: BeamElement? = null
-                        for (b in latestProject.beams.reversed()) {
-                            val rad = Math.toRadians(-b.angleDeg.toDouble())
-                            val dx = wPt.x - b.cx
-                            val dy = wPt.y - b.cy
-                            val lx = (dx * cos(rad) - dy * sin(rad)).toFloat()
-                            val ly = (dx * sin(rad) + dy * cos(rad)).toFloat()
-                            if (abs(lx) <= b.lengthMm / 2f + hitRadiusMm * 0.5f &&
-                                abs(ly) <= b.widthMm / 2f + hitRadiusMm * 0.75f
-                            ) {
-                                hitBeam = b
                                 break
                             }
-                        }
-                        if (hitBeam != null) {
-                            onSelectWall(null)
-                            onSelectBeam(hitBeam.id)
-                            return@detectTapGestures
-                        }
 
-                        var bestWall: WallSegment? = null
-                        var bestDist = hitRadiusMm
-                        for (w in latestProject.walls) {
-                            val d = distPointToSegment(wPt.x, wPt.y, w.x1, w.y1, w.x2, w.y2)
-                            if (d < bestDist) {
-                                bestDist = d
-                                bestWall = w
-                            }
-                        }
-                        if (bestWall != null) {
-                            onSelectBeam(null)
-                            onSelectWall(bestWall.id)
-                            return@detectTapGestures
-                        }
+                            if (pressedChanges.size >= 2) {
+                                // 2-finger Pinch-to-Zoom (focal-centered) + 2-finger Pan!
+                                wasMultiTouch = true
+                                movedBeyondSlop = true
+                                activeBeamDrag = null
+                                draggingBeamId = null
 
-                        // Tapped empty canvas
-                        if (latestSelectedWall != null || latestSelectedBeam != null) {
-                            onSelectWall(null)
-                            onSelectBeam(null)
-                        }
+                                // Guard against 1-frame centroid jump on the exact frame the 2nd finger lands
+                                if (pressedChanges.count { it.previousPressed } >= 2) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = false)
 
-                        // Only update aiming ray in AIM mode
-                        if (latestMode == CanvasInteractionMode.AIM) {
-                            val dx = wPt.x - latestStartPt.x
-                            val dy = wPt.y - latestStartPt.y
-                            if (hypot(dx.toDouble(), dy.toDouble()) > 30.0) {
-                                var deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                                if (deg < 0f) deg += 360f
-                                deg = if (latestSnap) ((deg / 45f).roundToInt() * 45f) % 360f else deg.roundToInt().toFloat() % 360f
-                                onAimDirectionDeg(deg)
+                                    if ((zoomChange.isFinite() && zoomChange > 0f && zoomChange != 1f) || panChange != Offset.Zero) {
+                                        val oldScale = scale
+                                        val newScale = (oldScale * zoomChange).coerceIn(0.008f, 0.60f)
+                                        val ratio = newScale / oldScale
+                                        val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+                                        val newPan = if (centroid != Offset.Unspecified) {
+                                            (centroid + panChange - center) - (centroid - center - pan) * ratio
+                                        } else {
+                                            pan + panChange
+                                        }
+                                        scale = newScale
+                                        pan = newPan
+                                    }
+                                }
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (!wasMultiTouch) {
+                                // Single finger drag (move selected beam OR pan blueprint)
+                                val ch = pressedChanges.first()
+                                val totalDist = (ch.position - downPos).getDistance()
+                                if (!movedBeyondSlop && totalDist >= touchSlop) {
+                                    movedBeyondSlop = true
+                                }
+                                if (movedBeyondSlop) {
+                                    val delta = ch.position - prevSinglePos
+                                    if (delta != Offset.Zero) {
+                                        val bId = activeBeamDrag
+                                        if (bId != null) {
+                                            val b = latestProject.beams.find { it.id == bId }
+                                            if (b != null) {
+                                                onMoveBeam(bId, b.cx + delta.x / scale, b.cy - delta.y / scale)
+                                            }
+                                        } else {
+                                            pan += delta
+                                        }
+                                        ch.consume()
+                                    }
+                                }
+                                prevSinglePos = ch.position
+                            } else {
+                                // Transitioned from 2 fingers back to 1 finger: smoothly pan without jump
+                                val ch = pressedChanges.first()
+                                val delta = ch.position - ch.previousPosition
+                                if (delta != Offset.Zero) {
+                                    pan += delta
+                                    ch.consume()
+                                }
+                                prevSinglePos = ch.position
                             }
                         }
                     }
-                }
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = { start ->
-                            val wPt = screenToWorld(start.x, start.y)
-                            val selBeam = latestProject.beams.find { it.id == latestSelectedBeam }
-                            if (selBeam != null) {
-                                val d = hypot((wPt.x - selBeam.cx).toDouble(), (wPt.y - selBeam.cy).toDouble()).toFloat()
-                                if (d <= max(selBeam.lengthMm / 2f, 400f) + 380f) {
-                                    draggingBeamId = selBeam.id
-                                    return@detectDragGestures
-                                }
-                            }
-                            draggingBeamId = null
-                        },
-                        onDragEnd = { draggingBeamId = null },
-                        onDragCancel = { draggingBeamId = null },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val bId = draggingBeamId
-                            if (bId != null) {
-                                val b = latestProject.beams.find { it.id == bId }
-                                if (b != null) {
-                                    onMoveBeam(bId, b.cx + dragAmount.x / scale, b.cy - dragAmount.y / scale)
-                                }
-                            } else {
-                                pan += dragAmount
-                            }
-                        }
-                    )
                 }
         ) {
             canvasSize = size
 
             // 1) Technical Blueprint Grid
-            val stepMm = if (scale < 0.03f) 1000f else 500f
+            val stepMm = when {
+                scale < 0.016f -> 2000f
+                scale < 0.032f -> 1000f
+                scale > 0.22f -> 200f
+                else -> 500f
+            }
             val topLeftW = screenToWorld(0f, 0f)
             val botRightW = screenToWorld(size.width, size.height)
             val startX = floor(topLeftW.x / stepMm) * stepMm
@@ -743,8 +807,8 @@ fun FloorPlanCanvas(
             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            MicroIndexTag("+", false, palette) { scale = (scale * 1.25f).coerceAtMost(0.35f) }
-            MicroIndexTag("-", false, palette) { scale = (scale * 0.8f).coerceAtLeast(0.012f) }
+            MicroIndexTag("+", false, palette) { scale = (scale * 1.25f).coerceAtMost(0.60f) }
+            MicroIndexTag("-", false, palette) { scale = (scale * 0.8f).coerceAtLeast(0.008f) }
             MicroIndexTag("FIT", false, palette) { fitToView() }
         }
 
