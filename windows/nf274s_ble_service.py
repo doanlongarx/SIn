@@ -10,6 +10,7 @@ import datetime
 import hashlib
 import json
 import os
+import queue
 import re
 import socket
 import tempfile
@@ -23,8 +24,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from ble_nf274s import NF274SBleManager
+from hotkeys_win32 import DEFAULT_SHORTCUTS, GlobalHotkeyManager
 from lan_bridge import HTTP_PORT, UDP_DISCOVERY_PORT, get_local_lan_ip
 from sketchup_injector import (
+    focus_sketchup_window,
     format_dimension,
     get_foreground_process_info,
     is_sketchup_focused,
@@ -33,7 +36,7 @@ from sketchup_injector import (
 )
 
 APP_NAME = "SIn"
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.1.0"
 DEFAULT_GITHUB_REPO = "doanlongarx/SIn"
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SInLaser")
@@ -64,11 +67,20 @@ def load_config() -> Dict[str, Any]:
         "voice_migrated_v36": False,
         "invert_basis": False,
         "github_repo": DEFAULT_GITHUB_REPO,
+        "shortcuts_enabled": True,
+        "shortcuts": dict(DEFAULT_SHORTCUTS),
     }
     try:
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                defaults.update(json.load(f))
+                loaded = json.load(f)
+                saved_sc = loaded.pop("shortcuts", None)
+                defaults.update(loaded)
+                if isinstance(saved_sc, dict):
+                    merged_sc = dict(DEFAULT_SHORTCUTS)
+                    for k, v in saved_sc.items():
+                        merged_sc[str(k)] = str(v or "")
+                    defaults["shortcuts"] = merged_sc
     except Exception:
         pass
     if not defaults.get("voice_migrated_v36"):
@@ -399,6 +411,11 @@ class SInSketchUpService:
         self.live_mm: Optional[int] = None
         self.live_ts: float = 0.0
 
+        self.hotkey_seq = 0
+        self.last_hotkey: Optional[Dict[str, Any]] = None
+        self._sse_clients: List["queue.Queue[Dict[str, Any]]"] = []
+        self._sse_lock = threading.Lock()
+
         self.ble = NF274SBleManager(
             on_distance=self._on_ble_distance,
             on_status=self._on_ble_status,
@@ -406,8 +423,78 @@ class SInSketchUpService:
             on_state=self._on_ble_state,
             on_live_distance=self._on_ble_live_distance,
         )
+        self.hotkeys = GlobalHotkeyManager(
+            is_target_focused_fn=is_sketchup_focused,
+            on_hotkey=self._on_global_hotkey,
+        )
+        self.hotkeys.set_enabled(bool(self.cfg.get("shortcuts_enabled", True)))
+        self.hotkeys.set_shortcuts(self.cfg.get("shortcuts") or DEFAULT_SHORTCUTS)
         self.http_server: Optional[ThreadingHTTPServer] = None
         self.udp_sock: Optional[socket.socket] = None
+
+    def _broadcast_hotkey(self, payload: Dict[str, Any]):
+        with self._sse_lock:
+            dead = []
+            for q in self._sse_clients:
+                try:
+                    q.put_nowait(payload)
+                except Exception:
+                    dead.append(q)
+            for q in dead:
+                try:
+                    self._sse_clients.remove(q)
+                except ValueError:
+                    pass
+
+    def _on_global_hotkey(self, action: str, combo: str, phase: str):
+        handled_by_service = False
+        if phase == "down":
+            # Execute locked NF-274S BLE actions immediately (0ms lag, zero edits to ble_nf274s.py!)
+            if action == "single_measure":
+                with self.lock:
+                    self.live_mm = None
+                self.ble.trigger_single_measure()
+                handled_by_service = True
+            elif action == "laser_on":
+                self.ble.send_laser_on()
+                handled_by_service = True
+            elif action == "laser_off":
+                with self.lock:
+                    self.live_mm = None
+                self.ble.send_laser_off()
+                handled_by_service = True
+            elif action == "continuous_toggle":
+                if self.ble.measure_mode == "continuous":
+                    with self.lock:
+                        self.live_mm = None
+                    self.ble.stop_continuous()
+                else:
+                    with self.lock:
+                        self.live_mm = None
+                    self.ble.start_continuous()
+                handled_by_service = True
+            elif action == "take_live":
+                if self.ble.measure_mode == "continuous":
+                    with self.lock:
+                        mm_val = self.live_mm
+                        lbl = self.current_label
+                    if mm_val is not None and mm_val > 0:
+                        self.record_measurement(mm_val, lbl, "Lấy số đo (Live)", allow_auto_type=True)
+                handled_by_service = True
+
+        with self.lock:
+            self.hotkey_seq += 1
+            ev = {
+                "seq": self.hotkey_seq,
+                "action": action,
+                "key": combo,
+                "phase": phase,
+                "handled": handled_by_service,
+                "ts": time.time(),
+            }
+            if phase == "down":
+                self.last_hotkey = ev
+        self._broadcast_hotkey(ev)
 
     def _set_log(self, msg: str):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -559,6 +646,8 @@ class SInSketchUpService:
                 "config": dict(self.cfg),
                 "seq": self.seq,
                 "plan_seq": self.plan_seq,
+                "hotkey_seq": self.hotkey_seq,
+                "last_hotkey": self.last_hotkey,
                 "latest": latest,
                 "recent": self.history[-50:],
             }
@@ -588,6 +677,36 @@ class SInSketchUpService:
                 parsed = urlparse(self.path)
                 if parsed.path in ("/api/ping", "/api/latest", "/api/status"):
                     self._send_json(200, svc.snapshot())
+                elif parsed.path == "/api/hotkey_stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    q: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=64)
+                    with svc._sse_lock:
+                        svc._sse_clients.append(q)
+                    try:
+                        self.wfile.write(b": connected\n\n")
+                        self.wfile.flush()
+                        while not svc.stop_event.is_set():
+                            try:
+                                ev = q.get(timeout=12.0)
+                                msg = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                                self.wfile.write(msg)
+                                self.wfile.flush()
+                            except queue.Empty:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        with svc._sse_lock:
+                            try:
+                                svc._sse_clients.remove(q)
+                            except ValueError:
+                                pass
                 elif parsed.path == "/api/pending_plan":
                     with svc.lock:
                         self._send_json(200, {"ok": True, "plan_seq": svc.plan_seq, "plan": svc.latest_plan})
@@ -738,11 +857,33 @@ class SInSketchUpService:
                         return
                     self._send_json(200, {"ok": True, "cmd": cmd})
 
+                elif self.path.startswith("/api/shortcuts/state"):
+                    if "paused" in data:
+                        svc.hotkeys.set_paused(bool(data["paused"]))
+                    if "enabled" in data:
+                        with svc.lock:
+                            svc.cfg["shortcuts_enabled"] = bool(data["enabled"])
+                            save_config(svc.cfg)
+                        svc.hotkeys.set_enabled(bool(data["enabled"]))
+                    self._send_json(200, {"ok": True, "paused": svc.hotkeys.paused, "enabled": svc.hotkeys.enabled})
+
+                elif self.path.startswith("/api/focus_sketchup"):
+                    ok = focus_sketchup_window(svc.parent_pid)
+                    self._send_json(200, {"ok": ok})
+
                 elif self.path.startswith("/api/config"):
                     with svc.lock:
-                        for k in ("auto_type", "sketchup_only", "unit", "include_suffix", "decimal_comma", "press_enter", "mode", "offset_mm", "last_mac", "github_repo", "voice_vi", "voice_style", "voice_unit", "invert_basis"):
+                        for k in ("auto_type", "sketchup_only", "unit", "include_suffix", "decimal_comma", "press_enter", "mode", "offset_mm", "last_mac", "github_repo", "voice_vi", "voice_style", "voice_unit", "invert_basis", "shortcuts_enabled"):
                             if k in data:
                                 svc.cfg[k] = data[k]
+                        if "shortcuts" in data and isinstance(data["shortcuts"], dict):
+                            merged = dict(DEFAULT_SHORTCUTS)
+                            for sk, sv in data["shortcuts"].items():
+                                merged[str(sk)] = str(sv or "").strip()
+                            svc.cfg["shortcuts"] = merged
+                            svc.hotkeys.set_shortcuts(merged)
+                        if "shortcuts_enabled" in data:
+                            svc.hotkeys.set_enabled(bool(data["shortcuts_enabled"]))
                         if "label" in data:
                             svc.current_label = str(data["label"])
                         if data.get("mode") != "rect":
@@ -774,6 +915,7 @@ class SInSketchUpService:
             return
 
         self.ble.start(initial_mac=self.cfg.get("last_mac") or None)
+        self.hotkeys.start()
         threading.Thread(target=_prewarm_ngoc_huyen_samples, daemon=True).start()
         threading.Thread(target=self._udp_discovery_loop, daemon=True).start()
         if self.parent_pid > 0:
@@ -857,6 +999,10 @@ class SInSketchUpService:
         if self.stop_event.is_set():
             return
         self.stop_event.set()
+        try:
+            self.hotkeys.stop()
+        except Exception:
+            pass
         try:
             self.ble.stop()
         except Exception:

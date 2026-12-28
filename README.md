@@ -2,7 +2,7 @@
 
 Bộ ứng dụng đo hiện trạng kiến trúc trực tiếp bằng thước laser Bluetooth **NOYAFA NF-274S / NF-273L**, đồng bộ hai chiều giữa **SketchUp 2025 (All-in-One Plugin)** và **Android** theo phong cách giao diện **Swiss Micrographics** (3 chế độ: Trắng · Darkmode · Bảng xanh kỹ thuật).
 
-## Tính năng chính (`v4.0.1`)
+## Tính năng chính (`v4.1.0`)
 
 ### 1. Điều khiển thước laser NF-274S (BLE GATT `FFF0 / FFF6 / FFF7`)
 - **Đo 1 phát · tự tắt (`AA 55 83 00 0D 71`)**: 1 lần bấm cho duy nhất 1 số đo và tự tắt tia laser, có khóa chống bấm đúp và nút **Bật tia ngắm / Tắt laser** riêng.
@@ -11,6 +11,9 @@ Bộ ứng dụng đo hiện trạng kiến trúc trực tiếp bằng thước 
 - **Giọng đọc tiếng Việt miền Bắc (Ngọc Huyền 2.0)**: mặc định đọc từng chữ số theo `MM` (tùy chọn bật/tắt đuôi `"mi li mét"`), kèm bộ đệm RAM/đĩa phát tức thì.
 
 ### 2. SketchUp 2025 Plugin (All-in-One `.rbz`)
+- **Phím tắt bàn phím toàn cục (Settings ⚙ → Shortcuts)**: gán phím tùy ý cho mọi thao tác (`Bật tia ngắm`, `Tắt laser`, `Đo 1 phát`, `Đo liên tiếp`, `Lấy số đo`, `Tạo hồ sơ bản vẽ mới`, `Phác Line/HCN`, `Chọn cạnh`, cụm hướng `+X/-X/+Y/-Y/+Z/-Z`...), có **hiệu ứng nhấn phím đồng bộ tức thì (<3ms)** trên giao diện theo đúng theme đang chọn.
+- **Cụm điều hướng trực quan 2D + Trục Z**: bố trí 4 mũi tên `+X / -X / +Y / -Y` dạng chữ thập 2D và cột `+Z / -Z` bên phải, gán phím tắt riêng từng hướng.
+- **Chọn cạnh 1 click hiện xanh ngay**: tự động trả tiêu điểm về khung nhìn SketchUp giúp click 1 lần trên cạnh là sáng xanh ngay lập tức.
 - **Draft 2D → Gán cạnh laser**: vẽ phác nhanh mặt bằng 2D (`✎ PHÁC LINE` / `▭ PHÁC HCN`) → click chọn bất kỳ cạnh nào → bấm đo trên thước laser để tự nhập kích thước vào cạnh đó:
   - Tự scale toàn bản vẽ ở cạnh đo đầu tiên.
   - Giữ vuông góc 90° cho phòng chữ nhật / chữ L, hỗ trợ `Ctrl+Z` 1 bước và đảo đầu cố định.
@@ -25,5 +28,5 @@ Bộ ứng dụng đo hiện trạng kiến trúc trực tiếp bằng thước 
 
 ## Tải bản cài đặt
 Tải file mới nhất tại trang **[GitHub Releases](https://github.com/doanlongarx/SIn/releases/latest)**:
-- **SketchUp 2025**: `SIn_SketchUp_v4.0.1.rbz` (*Extensions → Extension Manager → Install Extension*)
-- **Android**: `SIn-Android-v4.0.1.apk`
+- **SketchUp 2025**: `SIn_SketchUp_v4.1.0.rbz` (*Extensions → Extension Manager → Install Extension*)
+- **Android**: `SIn-Android-v4.1.0.apk`

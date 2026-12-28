@@ -87,7 +87,8 @@ def get_foreground_process_info() -> Tuple[str, str]:
 
 def is_sketchup_focused() -> bool:
     exe, title = get_foreground_process_info()
-    return "sketchup" in exe or "sketchup" in title.lower()
+    tl = title.lower()
+    return "sketchup" in exe or "sketchup" in tl or tl.startswith("sin.")
 
 
 def is_sketchup_running() -> bool:
@@ -113,31 +114,65 @@ def is_sketchup_running() -> bool:
     return found[0]
 
 
-def focus_sketchup_window() -> bool:
-    """Brings the SketchUp window to foreground if running."""
+def focus_sketchup_window(parent_pid: int = 0) -> bool:
+    """Reliably brings the main SketchUp 3D viewport window (not SIn HtmlDialog) to foreground."""
+    GW_OWNER = 4
     target = [0]
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def enum_cb(hwnd, lparam):
-        if user32.IsWindowVisible(hwnd):
-            n = user32.GetWindowTextLengthW(hwnd)
-            if n > 0:
-                buf = ctypes.create_unicode_buffer(n + 1)
-                user32.GetWindowTextW(hwnd, buf, n + 1)
-                if "sketchup" in buf.value.lower():
-                    target[0] = hwnd
-                    return False
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER):
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        tl = buf.value.lower()
+        if tl.startswith("sin."):
+            return True
+        if parent_pid > 0:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == parent_pid:
+                target[0] = hwnd
+                return False
+        if "sketchup" in tl:
+            target[0] = hwnd
+            return False
         return True
 
     try:
         user32.EnumWindows(enum_cb, 0)
-        if target[0]:
-            user32.SetForegroundWindow(target[0])
-            time.sleep(0.08)
+        hwnd = target[0]
+        if not hwnd:
+            return False
+        fg = user32.GetForegroundWindow()
+        if fg == hwnd:
             return True
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached_fg = False
+        attached_tgt = False
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached_tgt:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
     except Exception:
-        pass
-    return False
+        return False
 
 
 def send_unicode_string(text: str, press_enter: bool = True, char_delay: float = 0.006):

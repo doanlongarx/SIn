@@ -1,4 +1,4 @@
-# SIn v4.0.1 — All-in-One SketchUp 2025 Plugin (Default Architectural DIM/Units + Draft 2D + Locked NF-274S Engine)
+# SIn v4.1.0 — All-in-One SketchUp 2025 Plugin (Global Shortcuts + 2D/Z Nav Pad + 1-Click Blue Select + Locked NF-274S Engine)
 require 'sketchup.rb'
 require 'json'
 require 'socket'
@@ -58,11 +58,51 @@ module SInLaserPlugin
 
     def onNewModel(model)
       SInLaserPlugin.attach_selection_observer(model)
+      SInLaserPlugin.apply_sin_units_and_dim_defaults(model)
     end
 
     def onOpenModel(model)
       SInLaserPlugin.attach_selection_observer(model)
     end
+  end
+
+  def self.focus_sketchup_viewport
+    if Sketchup.respond_to?(:focus)
+      Sketchup.focus
+      UI.start_timer(0.05, false) do
+        begin
+          Sketchup.focus
+          m = Sketchup.active_model
+          m.active_view.invalidate if m && m.active_view
+        rescue StandardError
+        end
+      end
+    end
+  rescue StandardError
+  end
+
+  def self.new_survey_file
+    @cursor_pt = Geom::Point3d.new(0, 0, 0)
+    @chain_pts = [Geom::Point3d.new(0, 0, 0)]
+    @edge_flip_anchor = false
+    Sketchup.file_new
+    UI.start_timer(0.18, false) do
+      begin
+        m = Sketchup.active_model
+        if m
+          attach_selection_observer(m)
+          apply_sin_units_and_dim_defaults(m)
+          m.active_view.camera.perspective = false
+          Sketchup.send_action('viewTop:')
+          m.active_view.invalidate
+          focus_sketchup_viewport
+        end
+      rescue StandardError
+      end
+    end
+    update_dialog_status('✓ ĐÃ TẠO HỒ SƠ BẢN VẼ MỚI (2D · MM)')
+  rescue StandardError => e
+    update_dialog_status("ERR HỒ SƠ MỚI: #{e.message}")
   end
 
   class DraftSelectionObserver < Sketchup::SelectionObserver
@@ -149,6 +189,13 @@ module SInLaserPlugin
       info = { hasEdge: false }
     end
     @dialog.execute_script("if(window.onEdgeSelection) window.onEdgeSelection(#{info.to_json});")
+    UI.start_timer(0.0, false) do
+      begin
+        m = Sketchup.active_model
+        m.active_view.invalidate if m && m.active_view
+      rescue StandardError
+      end
+    end
   rescue StandardError
   end
 
@@ -165,14 +212,17 @@ module SInLaserPlugin
       update_dialog_status(tool_kind == 'rect' ? 'DRAFT 2D: KÉO VẼ HCN PHÁC THẢO → CLICK CẠNH ĐỂ ĐO' : 'DRAFT 2D: VẼ PHÁC CÁC CẠNH → CLICK CẠNH ĐỂ ĐO')
     elsif tool_kind == 'select'
       Sketchup.send_action('selectSelectionTool:')
-      update_dialog_status('CHỌN 1 CẠNH TRÊN MẶT BẰNG RỒI BẤM ĐO TRÊN THƯỚC LASER')
+      update_dialog_status('CHỌN 1 CẠNH (CLICK 1 LẦN HIỆN XANH) RỒI BẤM ĐO TRÊN THƯỚC LASER')
     end
+    view.invalidate
+    focus_sketchup_viewport
   end
 
   def self.flip_selected_edge_anchor
     @edge_flip_anchor = !@edge_flip_anchor
     notify_edge_selection
     update_dialog_status(@edge_flip_anchor ? 'ĐÃ ĐẢO ĐẦU CỐ ĐỊNH CẠNH (←)' : 'ĐẦU CỐ ĐỊNH MẶC ĐỊNH (→)')
+    focus_sketchup_viewport
   end
 
   def self.reset_draft_measured_flags
@@ -188,6 +238,7 @@ module SInLaserPlugin
     model.commit_operation
     notify_edge_selection
     update_dialog_status('ĐÃ XÓA TRẠNG THÁI ĐÃ ĐO — LẦN ĐO TỚI SẼ TỰ SCALE LẠI')
+    focus_sketchup_viewport
   end
 
   def self.apply_sin_units_and_dim_defaults(model = Sketchup.active_model)
@@ -251,7 +302,9 @@ module SInLaserPlugin
     end
     restyle.call(model.entities)
     model.commit_operation
+    model.active_view.invalidate
     update_dialog_status("✓ CHUẨN UNITS (MM·0·KHÔNG ĐUÔI) + SLASH/CENTERED (#{cnt} DIM)")
+    focus_sketchup_viewport
   rescue StandardError => e
     model.abort_operation
     update_dialog_status("ERR DIM: #{e.message}")
@@ -399,8 +452,10 @@ module SInLaserPlugin
       end
 
       model.commit_operation
+      model.active_view.invalidate
       update_dialog_status("✓ #{action_tag}")
       notify_edge_selection
+      focus_sketchup_viewport
     rescue StandardError => e
       model.abort_operation
       update_dialog_status("ERR CẠNH: #{e.message}")
@@ -421,6 +476,7 @@ module SInLaserPlugin
     end
     @chain_pts = [@cursor_pt]
     update_dialog_status("ORIGIN (#{@cursor_pt.x.to_mm.round(0)}, #{@cursor_pt.y.to_mm.round(0)}, #{@cursor_pt.z.to_mm.round(0)}) MM")
+    focus_sketchup_viewport
   end
 
   def self.axis_vector(axis)
@@ -458,7 +514,9 @@ module SInLaserPlugin
 
     @cursor_pt = p2
     @chain_pts << p2
+    model.active_view.invalidate
     update_dialog_status("DRAW #{mm.round(0)} MM [#{axis.upcase}]")
+    focus_sketchup_viewport
   end
 
   def self.draw_wall_axis(len_mm, axis, thick_mm, height_mm)
@@ -497,7 +555,9 @@ module SInLaserPlugin
 
     @cursor_pt = p1
     @chain_pts << p1
+    model.active_view.invalidate
     update_dialog_status("WALL #{l.round(0)}×#{t.round(0)}×#{h.round(0)} MM")
+    focus_sketchup_viewport
   end
 
   def self.close_face
@@ -512,7 +572,9 @@ module SInLaserPlugin
     model.commit_operation
     @cursor_pt = @chain_pts.first
     @chain_pts = [@cursor_pt]
+    model.active_view.invalidate
     update_dialog_status(face ? 'CLOSED FACE OK' : 'CLOSED LOOP')
+    focus_sketchup_viewport
   end
 
   def self.draw_rectangle(len_mm, wid_mm)
@@ -536,7 +598,9 @@ module SInLaserPlugin
     model.selection.clear
     model.selection.add(face) if face
     model.commit_operation
+    model.active_view.invalidate
     update_dialog_status("RECT #{l.round(0)}×#{w.round(0)} MM (#{((l * w) / 1_000_000.0).round(2)} M²)")
+    focus_sketchup_viewport
   end
 
   def self.pushpull_selected(mm_val)
@@ -551,7 +615,9 @@ module SInLaserPlugin
     model.start_operation("SIn Đẩy khối #{mm.round(0)}mm", true)
     faces.each { |f| f.pushpull(mm.mm) }
     model.commit_operation
+    model.active_view.invalidate
     update_dialog_status("PUSH/PULL #{faces.length} FACE · #{mm.round(0)} MM")
+    focus_sketchup_viewport
   end
 
   # === Unified Continuous 2D/3D Architectural Floorplan Builder ===
@@ -1040,6 +1106,8 @@ module SInLaserPlugin
     @dialog.add_action_callback('flip_edge_anchor') { |_ctx| flip_selected_edge_anchor }
     @dialog.add_action_callback('reset_draft_flags') { |_ctx| reset_draft_measured_flags }
     @dialog.add_action_callback('sync_edge_selection') { |_ctx| notify_edge_selection }
+    @dialog.add_action_callback('focus_viewport') { |_ctx| focus_sketchup_viewport }
+    @dialog.add_action_callback('new_survey_file') { |_ctx| new_survey_file }
     @dialog.add_action_callback('apply_edge_measure') do |_ctx, mm, keep_ortho, auto_scale, auto_dim, auto_next|
       apply_edge_measure(mm, keep_ortho, auto_scale, auto_dim, auto_next)
     end
@@ -1137,13 +1205,202 @@ module SInLaserPlugin
           font-weight: 700;
           padding: 6px 8px;
           cursor: pointer;
-          transition: background 0.1s, color 0.1s;
+          transition: transform 0.09s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.1s, color 0.1s, box-shadow 0.12s, border-color 0.1s;
+          position: relative;
         }
         button:hover, .tag:hover { background: var(--surface); }
+        button:active:not(:disabled) { transform: translateY(1.5px) scale(0.97); }
         button.active, .tag.active { background: var(--active-bg); color: var(--active-fg); border-color: var(--active-bg); }
         button.laser-btn { background: var(--laser); color: #FFFFFF; border-color: var(--laser); }
         button:disabled { opacity: 0.4; cursor: not-allowed; }
         button.xs { padding: 3px 7px; font-size: 10px; }
+
+        /* Synchronized Keyboard Press Feedback (matches active Light / Dark / Blueprint theme) */
+        .kb-pressed {
+          transform: translateY(2px) scale(0.94) !important;
+          background: var(--laser) !important;
+          color: #FFFFFF !important;
+          border-color: var(--laser) !important;
+          box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--laser), inset 0 2px 6px rgba(0,0,0,0.30) !important;
+          z-index: 5;
+        }
+        .kb-pressed .kbd-tag {
+          background: #FFFFFF !important;
+          color: var(--laser) !important;
+          border-color: #FFFFFF !important;
+        }
+        .kbd-tag {
+          display: inline-block;
+          margin-left: 4px;
+          padding: 1px 4px;
+          font-size: 8.5px;
+          line-height: 1.2;
+          font-family: 'Consolas', monospace;
+          font-weight: 700;
+          border: 1px solid currentColor;
+          opacity: 0.78;
+          vertical-align: middle;
+        }
+        .kbd-tag:empty { display: none; }
+
+        /* Gear Settings Button */
+        .gear-btn {
+          display: inline-flex; align-items: center; justify-content: center;
+          width: 24px; height: 22px; padding: 0;
+        }
+        .gear-btn svg { width: 13px; height: 13px; transition: transform 0.25s ease; }
+        .gear-btn:hover svg { transform: rotate(45deg); }
+
+        /* 2D 4-Way Directional Pad (+X/-X/+Y/-Y) + Right-Side Z-Axis (+Z/-Z) */
+        .nav-cluster {
+          display: flex;
+          align-items: stretch;
+          gap: 8px;
+          margin-bottom: 7px;
+          padding: 8px;
+          border: 1px solid var(--border);
+          background: var(--surface);
+        }
+        .dpad-2d {
+          flex: 1;
+          display: grid;
+          grid-template-columns: 1fr 1fr 1fr;
+          grid-template-rows: 1fr 1fr 1fr;
+          gap: 4px;
+        }
+        .zpad-col {
+          width: 82px;
+          padding-left: 8px;
+          border-left: 1px solid var(--border);
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          gap: 4px;
+        }
+        .zpad-mid {
+          text-align: center;
+          font-size: 9.5px;
+          font-weight: 700;
+          color: var(--muted);
+          letter-spacing: 0.8px;
+          padding: 2px 0;
+        }
+        .dir-btn {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 2px;
+          padding: 5px 4px;
+          min-height: 46px;
+          background: var(--input);
+          border: 1px solid var(--strong);
+        }
+        .dir-btn.dir-active {
+          background: var(--active-bg);
+          color: var(--active-fg);
+          border-color: var(--active-bg);
+        }
+        .dir-btn .dir-ico { width: 22px; height: 22px; display: block; }
+        .dir-btn .dir-lbl { font-size: 10px; line-height: 1; font-weight: 700; }
+        .dir-btn .kbd-tag { margin-left: 0; font-size: 8px; padding: 0 3px; }
+        .dir-center {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 1px;
+          padding: 4px;
+          background: var(--bg);
+          border: 1px dashed var(--border);
+          color: var(--muted);
+          font-size: 13px;
+        }
+        .dir-center:hover { border-style: solid; border-color: var(--strong); color: var(--ink); }
+        .dir-center .kbd-tag { margin-left: 0; font-size: 7.5px; padding: 0 3px; }
+
+        /* Floating Synchronized Shortcut HUD Toast */
+        .kb-hud {
+          position: fixed;
+          left: 14px; right: 14px; bottom: 12px;
+          background: var(--active-bg);
+          color: var(--active-fg);
+          border: 1px solid var(--laser);
+          padding: 6px 10px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          font-family: 'Consolas', monospace;
+          font-size: 11px;
+          font-weight: 700;
+          pointer-events: none;
+          opacity: 0;
+          transform: translateY(10px);
+          transition: opacity 0.14s ease, transform 0.14s ease;
+          z-index: 90;
+        }
+        .kb-hud.show { opacity: 1; transform: translateY(0); }
+        .kb-hud-key { background: var(--laser); color: #FFFFFF; padding: 1px 6px; font-size: 10.5px; }
+
+        /* Settings & Shortcuts Overlay Modal */
+        .modal-overlay {
+          position: fixed; inset: 0;
+          background: rgba(0, 0, 0, 0.55);
+          display: none;
+          align-items: stretch;
+          justify-content: center;
+          padding: 10px;
+          z-index: 100;
+        }
+        .modal-overlay.open { display: flex; }
+        .modal-panel {
+          width: 100%;
+          background: var(--bg);
+          border: 1.5px solid var(--strong);
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
+        }
+        .modal-head {
+          padding: 10px 12px;
+          border-bottom: 1px solid var(--strong);
+          background: var(--surface);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+        }
+        .modal-body {
+          flex: 1;
+          overflow-y: auto;
+          padding: 10px 12px;
+        }
+        .modal-foot {
+          padding: 8px 12px;
+          border-top: 1px solid var(--border);
+          background: var(--surface);
+          display: flex;
+          justify-content: space-between;
+          gap: 6px;
+        }
+        .sc-group {
+          font-size: 9.5px; font-weight: 700; color: var(--muted);
+          letter-spacing: 0.9px; text-transform: uppercase;
+          border-bottom: 1px solid var(--border);
+          padding: 6px 0 3px; margin-top: 6px;
+        }
+        .sc-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          padding: 5px 0; border-bottom: 1px solid var(--border);
+        }
+        .sc-name { font-size: 11px; flex: 1; }
+        .sc-key-btn {
+          min-width: 96px; text-align: center; padding: 4px 7px; font-size: 10.5px;
+        }
+        .sc-key-btn.recording {
+          background: var(--laser); color: #FFFFFF; border-color: var(--laser);
+          animation: scPulse 0.7s infinite alternate;
+        }
+        @keyframes scPulse { from { opacity: 1; } to { opacity: 0.65; } }
 
         /* Big Technical Readout */
         .readout-box {
@@ -1230,6 +1487,12 @@ module SInLaserPlugin
             <button id="th_light" class="xs active" onclick="setTheme('light')">TRẮNG</button>
             <button id="th_dark" class="xs" onclick="setTheme('dark')">DARK</button>
             <button id="th_blueprint" class="xs" onclick="setTheme('blueprint')">XANH KT</button>
+            <button id="btnSettings" class="xs gear-btn" onclick="openSettings()" title="Cài đặt & Phím tắt (Shortcuts)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3.2"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/>
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -1258,11 +1521,12 @@ module SInLaserPlugin
             <span id="basisRaw" class="sub mono" style="font-size:9.5px;cursor:pointer;" onclick="sendCmd('state')" title="Bấm để đồng bộ trạng thái ngay">S1:-- S0:-- ↻</span>
           </div>
           <div class="flex" style="margin-top:8px;">
-            <div class="row">
+            <div class="row" style="flex-wrap:wrap;gap:4px;">
               <button class="xs" onclick="doScan()">QUÉT BLE</button>
               <button class="xs" onclick="sendCmd('reconnect')">NỐI LẠI</button>
-              <button class="xs" onclick="sketchup.open_sin_file('3d')">MỞ .SIN 3D</button>
-              <button class="xs" onclick="sketchup.open_sin_file('2d')">MỞ .SIN 2D</button>
+              <button id="btnNewDoc" class="xs active" onclick="createNewDrawing()" title="Tạo hồ sơ bản vẽ SketchUp mới">＋ HỒ SƠ MỚI<span class="kbd-tag" data-sc="new_drawing"></span></button>
+              <button class="xs" onclick="sketchup.open_sin_file('3d')">.SIN 3D</button>
+              <button class="xs" onclick="sketchup.open_sin_file('2d')">.SIN 2D</button>
             </div>
           </div>
         </div>
@@ -1270,12 +1534,13 @@ module SInLaserPlugin
         <div id="scanBox" class="scan-box mono"></div>
 
         <div class="grid2" style="margin-bottom:5px;">
-          <button id="btnSingle" class="active" onclick="triggerSingle()">ĐO 1 PHÁT · TỰ TẮT</button>
-          <button id="btnLaser" onclick="sendCmd('laser_toggle')">BẬT TIA NGẮM</button>
+          <button id="btnSingle" class="active" onclick="triggerSingle()"><span class="btn-txt">ĐO 1 PHÁT · TỰ TẮT</span><span class="kbd-tag" data-sc="single_measure"></span></button>
+          <button id="btnCont" onclick="toggleContinuous()"><span class="btn-txt">ĐO LIÊN TIẾP</span><span class="kbd-tag" data-sc="continuous_toggle"></span></button>
         </div>
-        <div class="grid2">
-          <button id="btnCont" onclick="toggleContinuous()">ĐO LIÊN TIẾP</button>
-          <button id="btnTake" class="laser-btn" disabled onclick="takeLiveReading()">LẤY SỐ ĐO</button>
+        <div class="grid3">
+          <button id="btnLaserOn" onclick="triggerLaserOn()"><span class="btn-txt">BẬT TIA NGẮM</span><span class="kbd-tag" data-sc="laser_on"></span></button>
+          <button id="btnLaserOff" onclick="triggerLaserOff()"><span class="btn-txt">TẮT LASER</span><span class="kbd-tag" data-sc="laser_off"></span></button>
+          <button id="btnTake" class="laser-btn" disabled onclick="takeLiveReading()"><span class="btn-txt">LẤY SỐ ĐO</span><span class="kbd-tag" data-sc="take_live"></span></button>
         </div>
 
         <!-- INDEX TABS -->
@@ -1299,14 +1564,14 @@ module SInLaserPlugin
             </div>
             <div id="edgeSub" class="sub mono" style="margin-bottom:6px;">VẼ PHÁC 2D → CLICK CHỌN 1 CẠNH → BẤM ĐO TRÊN THƯỚC</div>
             <div class="grid3" style="margin-bottom:5px;">
-              <button class="xs active" onclick="sketchup.start_draft_tool('line')">✎ PHÁC LINE</button>
-              <button class="xs" onclick="sketchup.start_draft_tool('rect')">▭ PHÁC HCN</button>
-              <button class="xs" onclick="sketchup.start_draft_tool('select')">↖ CHỌN CẠNH</button>
+              <button id="btnDraftLine" class="xs active" onclick="startDraft('line')">✎ PHÁC LINE<span class="kbd-tag" data-sc="draft_line"></span></button>
+              <button id="btnDraftRect" class="xs" onclick="startDraft('rect')">▭ PHÁC HCN<span class="kbd-tag" data-sc="draft_rect"></span></button>
+              <button id="btnDraftSelect" class="xs" onclick="startDraft('select')">↖ CHỌN CẠNH<span class="kbd-tag" data-sc="draft_select"></span></button>
             </div>
             <div class="grid3" style="margin-bottom:5px;">
-              <button class="xs" onclick="sketchup.flip_edge_anchor()">⇄ ĐẢO MỐC</button>
+              <button id="btnFlipAnchor" class="xs" onclick="triggerFlipAnchor()">⇄ ĐẢO MỐC<span class="kbd-tag" data-sc="flip_anchor"></span></button>
               <button class="xs" onclick="sketchup.reset_draft_flags()">↺ XÓA KHÓA</button>
-              <button class="xs" onclick="sketchup.apply_dim_defaults()" title="Áp dụng chuẩn Decimal mm (0, không đuôi) · Slash · Align Centered">⚙ CHUẨN DIM</button>
+              <button id="btnApplyDim" class="xs" onclick="triggerApplyDim()" title="Áp dụng chuẩn Decimal mm (0, không đuôi) · Slash · Align Centered">⚙ CHUẨN DIM<span class="kbd-tag" data-sc="apply_dim"></span></button>
             </div>
             <div class="grid2">
               <div id="brDraftEdge" class="bracket" onclick="toggleDraftOpt('draftEdgeMode')"><span class="bracket-box">[x]</span> GÁN VÀO CẠNH CHỌN</div>
@@ -1358,25 +1623,66 @@ module SInLaserPlugin
 
           <div class="sec-rule">
             <span class="sec-code mono">SI-04</span>
-            <span class="sec-title">Arrow Set & 3D Geometry</span>
+            <span class="sec-title">Điều Hướng 2D (+X/-X/+Y/-Y) & Trục Z</span>
           </div>
 
-          <div class="grid3" style="margin-bottom:5px;">
-            <button onclick="drawAxis('+x')">→ +X</button>
-            <button onclick="drawAxis('+y')">↑ +Y</button>
-            <button onclick="drawAxis('+z')">⭡ +Z</button>
-            <button onclick="drawAxis('-x')">← -X</button>
-            <button onclick="drawAxis('-y')">↓ -Y</button>
-            <button onclick="drawAxis('-z')">⭣ -Z</button>
+          <div class="nav-cluster">
+            <div class="dpad-2d">
+              <div></div>
+              <button id="btnAxisPosY" class="dir-btn" onclick="drawAxis('+y')" title="Vẽ hướng +Y (Lên 2D)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M12 21 L18 15 L24 21" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">+Y</span>
+                <span class="kbd-tag" data-sc="axis_+y"></span>
+              </button>
+              <div></div>
+
+              <button id="btnAxisNegX" class="dir-btn" onclick="drawAxis('-x')" title="Vẽ hướng -X (Trái 2D)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M21 12 L15 18 L21 24" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">-X</span>
+                <span class="kbd-tag" data-sc="axis_-x"></span>
+              </button>
+              <button id="btnResetOrigin" class="dir-center" onclick="triggerResetOrigin()" title="Đặt mốc vẽ (0,0)">
+                <span>⌖</span>
+                <span class="kbd-tag" data-sc="reset_origin"></span>
+              </button>
+              <button id="btnAxisPosX" class="dir-btn dir-active" onclick="drawAxis('+x')" title="Vẽ hướng +X (Phải 2D)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M15 12 L21 18 L15 24" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">+X</span>
+                <span class="kbd-tag" data-sc="axis_+x"></span>
+              </button>
+
+              <div></div>
+              <button id="btnAxisNegY" class="dir-btn" onclick="drawAxis('-y')" title="Vẽ hướng -Y (Xuống 2D)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M12 15 L18 21 L24 15" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">-Y</span>
+                <span class="kbd-tag" data-sc="axis_-y"></span>
+              </button>
+              <div></div>
+            </div>
+
+            <div class="zpad-col">
+              <button id="btnAxisPosZ" class="dir-btn" onclick="drawAxis('+z')" title="Vẽ trục +Z (Lên cao)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M12 21 L18 15 L24 21" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">+Z</span>
+                <span class="kbd-tag" data-sc="axis_+z"></span>
+              </button>
+              <div class="zpad-mid mono">TRỤC Z</div>
+              <button id="btnAxisNegZ" class="dir-btn" onclick="drawAxis('-z')" title="Vẽ trục -Z (Xuống thấp)">
+                <svg class="dir-ico" viewBox="0 0 36 36"><rect x="3" y="3" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M12 15 L18 21 L24 15" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="dir-lbl">-Z</span>
+                <span class="kbd-tag" data-sc="axis_-z"></span>
+              </button>
+            </div>
           </div>
+
           <div class="grid2" style="margin-bottom:6px;">
             <button onclick="drawRectLast2()">HCN (2 SỐ CUỐI)</button>
-            <button onclick="doPushPull()">PUSH/PULL FACE</button>
-            <button onclick="sketchup.close_face()">KHÉP KÍN MẶT</button>
-            <button onclick="sketchup.reset_origin()">ĐẶT MỐC VẼ</button>
+            <button id="btnPushPull" onclick="doPushPull()">PUSH/PULL FACE<span class="kbd-tag" data-sc="pushpull"></span></button>
+            <button id="btnCloseFace" onclick="triggerCloseFace()">KHÉP KÍN MẶT<span class="kbd-tag" data-sc="close_face"></span></button>
+            <button onclick="triggerResetOrigin()">ĐẶT MỐC VẼ</button>
           </div>
           <div class="flex" style="margin-bottom:6px;">
-            <button class="active" style="flex:1;" onclick="drawWall()">DỰNG TƯỜNG 3D</button>
+            <button id="btnDrawWall" class="active" style="flex:1;" onclick="drawWall()">DỰNG TƯỜNG 3D<span class="kbd-tag" data-sc="draw_wall"></span></button>
             <select id="wallThick" style="width:70px;">
               <option value="110">T 110</option>
               <option value="220">T 220</option>
@@ -1427,7 +1733,7 @@ module SInLaserPlugin
             <span class="sec-title">GitHub OTA Update</span>
           </div>
           <div class="flex" style="margin-bottom:6px;">
-            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.0.1</span>
+            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.1.0</span>
             <button class="xs active" onclick="checkGitHubUpdate(false)">KIỂM TRA UPDATE</button>
           </div>
           <div class="flex" style="margin-bottom:6px;">
@@ -1440,8 +1746,35 @@ module SInLaserPlugin
         </div>
 
         <div class="footer mono">
-          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.0.1</span>
-          <span id="updBadge" style="cursor:pointer;" onclick="openTab(3)">SIn. v4.0.1</span>
+          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.1.0</span>
+          <span id="updBadge" style="cursor:pointer;" onclick="openTab(3)">SIn. v4.1.0</span>
+        </div>
+
+        <!-- FLOATING SYNCHRONIZED KEYBOARD PRESS HUD -->
+        <div id="kbHud" class="kb-hud">
+          <span id="kbHudText">PHÍM TẮT</span>
+          <span id="kbHudKey" class="kb-hud-key">F2</span>
+        </div>
+
+        <!-- SETTINGS & SHORTCUTS MODAL -->
+        <div id="settingsOverlay" class="modal-overlay" onclick="if(event.target===this) closeSettings()">
+          <div class="modal-panel">
+            <div class="modal-head">
+              <span class="mono" style="font-weight:700;font-size:12px;">⚙ CÀI ĐẶT · SHORTCUTS</span>
+              <button class="xs active" onclick="closeSettings()">✕ ĐÓNG</button>
+            </div>
+            <div class="modal-body">
+              <div id="brShortcutsEnabled" class="bracket" style="margin-bottom:4px;" onclick="toggleShortcutsEnabled()"><span class="bracket-box">[x]</span> BẬT PHÍM TẮT BÀN PHÍM TOÀN CỤC (HOẠT ĐỘNG NGAY TRONG SKETCHUP)</div>
+              <div class="sub mono" style="margin-bottom:6px;line-height:1.45;">
+                Bấm vào ô phím bên phải rồi nhấn phím hoặc tổ hợp phím muốn gán (F1–F12, Ctrl/Alt/Shift + phím, Mũi tên, Numpad). Nhấn <b>ESC</b> để hủy · <b>✕</b> để xóa phím.
+              </div>
+              <div id="shortcutList" class="mono"></div>
+            </div>
+            <div class="modal-foot">
+              <button class="xs" onclick="resetDefaultShortcuts()">↺ KHÔI PHỤC MẶC ĐỊNH</button>
+              <button class="xs active" onclick="closeSettings()">✓ XONG</button>
+            </div>
+          </div>
         </div>
 
       <script>
@@ -1458,6 +1791,369 @@ module SInLaserPlugin
         let pendingDownloadUrl = '';
         let updTimer = null;
         let autoCheckedUpd = false;
+
+        // === PC KEYBOARD SHORTCUTS CATALOG & SYNCHRONIZED PRESS ENGINE ===
+        const DEFAULT_SHORTCUTS = {
+          single_measure: 'F2',
+          laser_on: 'F3',
+          laser_off: 'F4',
+          continuous_toggle: 'F5',
+          take_live: 'F6',
+          draft_line: 'F7',
+          draft_rect: 'F8',
+          draft_select: 'F9',
+          new_drawing: 'Ctrl+Shift+N',
+          'axis_+y': 'Alt+Up',
+          'axis_-y': 'Alt+Down',
+          'axis_-x': 'Alt+Left',
+          'axis_+x': 'Alt+Right',
+          'axis_+z': 'Alt+PageUp',
+          'axis_-z': 'Alt+PageDown',
+          draw_wall: 'Alt+W',
+          pushpull: 'Alt+P',
+          close_face: 'Alt+C',
+          reset_origin: 'Alt+O',
+          flip_anchor: 'Alt+F',
+          apply_dim: 'Alt+M',
+          toggle_voice: 'Alt+V'
+        };
+        const SHORTCUT_GROUPS = [
+          {
+            title: 'ĐO THƯỚC LASER (NF-274S)',
+            items: [
+              { id: 'single_measure', label: 'Đo 1 phát · tự tắt', btn: 'btnSingle' },
+              { id: 'laser_on', label: 'Bật tia ngắm', btn: 'btnLaserOn' },
+              { id: 'laser_off', label: 'Tắt laser', btn: 'btnLaserOff' },
+              { id: 'continuous_toggle', label: 'Đo liên tiếp (Bật/Tắt)', btn: 'btnCont' },
+              { id: 'take_live', label: 'Lấy số đo (Live)', btn: 'btnTake' }
+            ]
+          },
+          {
+            title: 'HỒ SƠ & DRAFT 2D SKETCHUP',
+            items: [
+              { id: 'new_drawing', label: 'Tạo hồ sơ bản vẽ mới', btn: 'btnNewDoc' },
+              { id: 'draft_line', label: 'Phác Line 2D', btn: 'btnDraftLine' },
+              { id: 'draft_rect', label: 'Phác HCN 2D', btn: 'btnDraftRect' },
+              { id: 'draft_select', label: 'Chọn cạnh gán đo (1 click)', btn: 'btnDraftSelect' },
+              { id: 'flip_anchor', label: 'Đảo mốc cố định cạnh', btn: 'btnFlipAnchor' },
+              { id: 'apply_dim', label: 'Áp dụng chuẩn DIM & Units', btn: 'btnApplyDim' }
+            ]
+          },
+          {
+            title: 'ĐIỀU HƯỚNG 2D (+X/-X/+Y/-Y) & TRỤC Z',
+            items: [
+              { id: 'axis_+y', label: 'Mũi tên lên (+Y)', btn: 'btnAxisPosY' },
+              { id: 'axis_-y', label: 'Mũi tên xuống (-Y)', btn: 'btnAxisNegY' },
+              { id: 'axis_-x', label: 'Mũi tên trái (-X)', btn: 'btnAxisNegX' },
+              { id: 'axis_+x', label: 'Mũi tên phải (+X)', btn: 'btnAxisPosX' },
+              { id: 'axis_+z', label: 'Trục Z lên (+Z)', btn: 'btnAxisPosZ' },
+              { id: 'axis_-z', label: 'Trục Z xuống (-Z)', btn: 'btnAxisNegZ' }
+            ]
+          },
+          {
+            title: 'DỰNG HÌNH 3D & GIỌNG ĐỌC',
+            items: [
+              { id: 'draw_wall', label: 'Dựng tường 3D', btn: 'btnDrawWall' },
+              { id: 'pushpull', label: 'Push/Pull Face', btn: 'btnPushPull' },
+              { id: 'close_face', label: 'Khép kín mặt', btn: 'btnCloseFace' },
+              { id: 'reset_origin', label: 'Đặt mốc vẽ (0,0)', btn: 'btnResetOrigin' },
+              { id: 'toggle_voice', label: 'Bật/Tắt đọc tiếng Việt', btn: 'brVoiceVi' }
+            ]
+          }
+        ];
+        const ACTION_META = {};
+        SHORTCUT_GROUPS.forEach(g => g.items.forEach(it => { ACTION_META[it.id] = it; }));
+
+        let shortcutsEnabled = true;
+        let shortcuts = Object.assign({}, DEFAULT_SHORTCUTS);
+        let recordingActionId = null;
+        let lastHotkeySeq = 0;
+        let hudTimer = null;
+        const pressTimestamps = {};
+        const pressReleaseTimers = {};
+
+        function prettyKeyLabel(combo) {
+          if (!combo) return '';
+          return combo
+            .replace(/\bArrowUp\b|\bUp\b/g, '↑')
+            .replace(/\bArrowDown\b|\bDown\b/g, '↓')
+            .replace(/\bArrowLeft\b|\bLeft\b/g, '←')
+            .replace(/\bArrowRight\b|\bRight\b/g, '→')
+            .replace(/\bPageUp\b/g, 'PgUp')
+            .replace(/\bPageDown\b/g, 'PgDn')
+            .replace(/\bShift\b/g, '⇧')
+            .replace(/\bNumpad/g, 'Num');
+        }
+
+        function updateKeycapBadges() {
+          document.querySelectorAll('[data-sc]').forEach(el => {
+            const aid = el.getAttribute('data-sc');
+            const c = shortcutsEnabled ? (shortcuts[aid] || '') : '';
+            el.textContent = prettyKeyLabel(c);
+          });
+        }
+
+        function setShortcutPause(paused) {
+          fetch(API + '/api/shortcuts/state', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paused: !!paused })
+          }).catch(() => {});
+        }
+
+        function isSettingsOpen() {
+          return document.getElementById('settingsOverlay').classList.contains('open');
+        }
+
+        function isEditingText() {
+          const ae = document.activeElement;
+          if (!ae) return false;
+          const tag = (ae.tagName || '').toUpperCase();
+          return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+        }
+
+        function returnFocusToSketchUp(delayMs) {
+          if (isSettingsOpen() || isEditingText()) return;
+          setTimeout(() => {
+            if (isSettingsOpen() || isEditingText()) return;
+            try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (e) {}
+            try { sketchup.focus_viewport(); } catch (e) {}
+          }, delayMs || 35);
+        }
+
+        // Auto-return focus to SketchUp viewport when pointer glides off SIn panel -> 1st click on any line turns BLUE immediately!
+        document.addEventListener('mouseleave', () => {
+          if (!isSettingsOpen() && !isEditingText()) {
+            returnFocusToSketchUp(10);
+          }
+        });
+        document.addEventListener('focusin', (e) => {
+          const tag = (e.target && e.target.tagName || '').toUpperCase();
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') setShortcutPause(true);
+        });
+        document.addEventListener('focusout', () => {
+          setTimeout(() => {
+            if (!recordingActionId && !isEditingText()) setShortcutPause(false);
+          }, 30);
+        });
+
+        function showKeyHud(actionId, combo) {
+          const meta = ACTION_META[actionId];
+          const hud = document.getElementById('kbHud');
+          document.getElementById('kbHudText').textContent = '⌨ ' + (meta ? meta.label.toUpperCase() : actionId.toUpperCase());
+          document.getElementById('kbHudKey').textContent = prettyKeyLabel(combo || shortcuts[actionId] || '');
+          hud.classList.add('show');
+          if (hudTimer) clearTimeout(hudTimer);
+          hudTimer = setTimeout(() => hud.classList.remove('show'), 950);
+        }
+
+        function syncButtonPressEffect(actionId, phase, combo) {
+          const meta = ACTION_META[actionId];
+          const el = meta ? document.getElementById(meta.btn) : null;
+          if (phase === 'down') {
+            if (combo) showKeyHud(actionId, combo);
+            if (!el) return;
+            if (pressReleaseTimers[actionId]) { clearTimeout(pressReleaseTimers[actionId]); delete pressReleaseTimers[actionId]; }
+            pressTimestamps[actionId] = Date.now();
+            el.classList.add('kb-pressed');
+            // Safety auto-release in case keyup wasn't seen
+            pressReleaseTimers[actionId] = setTimeout(() => {
+              el.classList.remove('kb-pressed');
+              delete pressReleaseTimers[actionId];
+            }, 900);
+          } else {
+            if (!el) return;
+            const elapsed = Date.now() - (pressTimestamps[actionId] || 0);
+            const remain = Math.max(0, 210 - elapsed);
+            if (pressReleaseTimers[actionId]) clearTimeout(pressReleaseTimers[actionId]);
+            pressReleaseTimers[actionId] = setTimeout(() => {
+              el.classList.remove('kb-pressed');
+              delete pressReleaseTimers[actionId];
+            }, remain);
+          }
+        }
+
+        function flashTap(actionId) {
+          syncButtonPressEffect(actionId, 'down', '');
+          setTimeout(() => syncButtonPressEffect(actionId, 'up', ''), 200);
+        }
+
+        function executeShortcutAction(actionId, handledByService) {
+          if (!handledByService) {
+            if (actionId === 'single_measure') triggerSingle();
+            else if (actionId === 'laser_on') triggerLaserOn();
+            else if (actionId === 'laser_off') triggerLaserOff();
+            else if (actionId === 'continuous_toggle') toggleContinuous();
+            else if (actionId === 'take_live') takeLiveReading();
+          }
+          if (actionId === 'new_drawing') createNewDrawing();
+          else if (actionId === 'draft_line') startDraft('line');
+          else if (actionId === 'draft_rect') startDraft('rect');
+          else if (actionId === 'draft_select') startDraft('select');
+          else if (actionId === 'flip_anchor') triggerFlipAnchor();
+          else if (actionId === 'apply_dim') triggerApplyDim();
+          else if (actionId.startsWith('axis_')) drawAxis(actionId.slice(5));
+          else if (actionId === 'draw_wall') drawWall();
+          else if (actionId === 'pushpull') doPushPull();
+          else if (actionId === 'close_face') triggerCloseFace();
+          else if (actionId === 'reset_origin') triggerResetOrigin();
+          else if (actionId === 'toggle_voice') toggleBracket('voiceVi');
+        }
+
+        function handleIncomingHotkeyEvent(ev) {
+          if (!ev || !ev.action) return;
+          if (ev.phase === 'down') {
+            if (ev.seq && ev.seq <= lastHotkeySeq) return;
+            if (ev.seq) lastHotkeySeq = ev.seq;
+            syncButtonPressEffect(ev.action, 'down', ev.key);
+            executeShortcutAction(ev.action, !!ev.handled);
+          } else if (ev.phase === 'up') {
+            syncButtonPressEffect(ev.action, 'up', ev.key);
+          }
+        }
+
+        // Instant <3ms SSE stream for synchronized keyboard press animation
+        let hotkeyEs = null;
+        function connectHotkeyStream() {
+          if (hotkeyEs) { try { hotkeyEs.close(); } catch (e) {} }
+          try {
+            hotkeyEs = new EventSource(API + '/api/hotkey_stream');
+            hotkeyEs.onmessage = (e) => {
+              try { handleIncomingHotkeyEvent(JSON.parse(e.data)); } catch (err) {}
+            };
+            hotkeyEs.onerror = () => {
+              try { hotkeyEs.close(); } catch (err) {}
+              hotkeyEs = null;
+              setTimeout(connectHotkeyStream, 2000);
+            };
+          } catch (e) {
+            setTimeout(connectHotkeyStream, 2500);
+          }
+        }
+
+        function normalizeDomKeyEvent(e) {
+          const code = e.code || '';
+          const key = e.key || '';
+          if (['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(key)) return null;
+          let main = '';
+          if (/^F([1-9]|1[0-2])$/.test(key)) main = key;
+          else if (/^Key([A-Z])$/.test(code)) main = code.slice(3);
+          else if (/^Digit([0-9])$/.test(code)) main = code.slice(5);
+          else if (code.startsWith('Numpad')) main = code;
+          else if (key === 'ArrowUp') main = 'Up';
+          else if (key === 'ArrowDown') main = 'Down';
+          else if (key === 'ArrowLeft') main = 'Left';
+          else if (key === 'ArrowRight') main = 'Right';
+          else if (key === 'PageUp' || key === 'PageDown' || key === 'Home' || key === 'End' || key === 'Insert' || key === 'Tab') main = key;
+          else if (key === ' ' || code === 'Space') main = 'Space';
+          else if (['-', '=', '[', ']', ';', "'", ',', '.', '/', '`', '\\'].includes(key)) main = key;
+          else if (key.length === 1) main = key.toUpperCase();
+          else return null;
+
+          const parts = [];
+          if (e.ctrlKey) parts.push('Ctrl');
+          if (e.altKey) parts.push('Alt');
+          if (e.shiftKey) parts.push('Shift');
+          parts.push(main);
+          return parts.join('+');
+        }
+
+        function openSettings() {
+          recordingActionId = null;
+          document.getElementById('settingsOverlay').classList.add('open');
+          setShortcutPause(true);
+          renderShortcutList();
+        }
+        function closeSettings() {
+          recordingActionId = null;
+          document.getElementById('settingsOverlay').classList.remove('open');
+          setShortcutPause(false);
+          returnFocusToSketchUp(40);
+        }
+        function toggleShortcutsEnabled() {
+          shortcutsEnabled = !shortcutsEnabled;
+          const el = document.getElementById('brShortcutsEnabled');
+          el.classList.toggle('off', !shortcutsEnabled);
+          el.querySelector('.bracket-box').textContent = shortcutsEnabled ? '[x]' : '[ ]';
+          updateKeycapBadges();
+          saveShortcutsToService();
+        }
+        function startRecordShortcut(actionId) {
+          recordingActionId = actionId;
+          setShortcutPause(true);
+          renderShortcutList();
+        }
+        function clearShortcut(actionId) {
+          shortcuts[actionId] = '';
+          if (recordingActionId === actionId) recordingActionId = null;
+          updateKeycapBadges();
+          renderShortcutList();
+          saveShortcutsToService();
+        }
+        function resetDefaultShortcuts() {
+          shortcuts = Object.assign({}, DEFAULT_SHORTCUTS);
+          recordingActionId = null;
+          updateKeycapBadges();
+          renderShortcutList();
+          saveShortcutsToService();
+        }
+        function saveShortcutsToService() {
+          fetch(API + '/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ shortcuts: shortcuts, shortcuts_enabled: shortcutsEnabled })
+          }).catch(() => {});
+        }
+        function renderShortcutList() {
+          const enEl = document.getElementById('brShortcutsEnabled');
+          if (enEl) {
+            enEl.classList.toggle('off', !shortcutsEnabled);
+            enEl.querySelector('.bracket-box').textContent = shortcutsEnabled ? '[x]' : '[ ]';
+          }
+          const wrap = document.getElementById('shortcutList');
+          if (!wrap) return;
+          let html = '';
+          SHORTCUT_GROUPS.forEach(g => {
+            html += `<div class="sc-group">${g.title}</div>`;
+            g.items.forEach(it => {
+              const isRec = (recordingActionId === it.id);
+              const val = shortcuts[it.id] || '';
+              const txt = isRec ? 'NHẤN PHÍM...' : (val ? prettyKeyLabel(val) : 'CHƯA GÁN');
+              html += `<div class="sc-row">
+                <span class="sc-name">${it.label}</span>
+                <button class="xs sc-key-btn ${isRec ? 'recording' : (val ? 'active' : '')}" onclick="startRecordShortcut('${it.id}')">${txt}</button>
+                <button class="xs" onclick="clearShortcut('${it.id}')" title="Xóa phím tắt">✕</button>
+              </div>`;
+            });
+          });
+          wrap.innerHTML = html;
+        }
+
+        window.addEventListener('keydown', (e) => {
+          if (!recordingActionId) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            recordingActionId = null;
+            renderShortcutList();
+            return;
+          }
+          if (e.key === 'Backspace' || e.key === 'Delete') {
+            clearShortcut(recordingActionId);
+            return;
+          }
+          const combo = normalizeDomKeyEvent(e);
+          if (!combo) return;
+          // Auto-resolve duplicate shortcut binding cleanly
+          Object.keys(shortcuts).forEach(k => {
+            if (k !== recordingActionId && (shortcuts[k] || '').toUpperCase() === combo.toUpperCase()) {
+              shortcuts[k] = '';
+            }
+          });
+          shortcuts[recordingActionId] = combo;
+          recordingActionId = null;
+          updateKeycapBadges();
+          renderShortcutList();
+          saveShortcutsToService();
+        }, true);
 
         function setTheme(t) {
           document.body.setAttribute('data-theme', t);
@@ -1614,16 +2310,29 @@ module SInLaserPlugin
         function triggerSingle() {
           if (isSingleBusy) return;
           isSingleBusy = true;
-          document.getElementById('btnSingle').disabled = true;
-          document.getElementById('btnSingle').textContent = 'ĐANG ĐO 1 PHÁT...';
+          const b = document.getElementById('btnSingle');
+          b.disabled = true;
+          const t = b.querySelector('.btn-txt');
+          if (t) t.textContent = 'ĐANG ĐO 1 PHÁT...';
           sendCmd('single_measure');
+          returnFocusToSketchUp(45);
+        }
+        function triggerLaserOn() {
+          sendCmd('laser_on');
+          returnFocusToSketchUp(45);
+        }
+        function triggerLaserOff() {
+          sendCmd('laser_off');
+          returnFocusToSketchUp(45);
         }
         function toggleContinuous() {
           sendCmd(isContinuous ? 'continuous_stop' : 'continuous_start');
+          returnFocusToSketchUp(45);
         }
         function takeLiveReading() {
           if (!isContinuous) {
             setSuStatus('HÃY BẬT [ĐO LIÊN TIẾP] TRƯỚC RỒI BẤM [LẤY SỐ ĐO]');
+            returnFocusToSketchUp(45);
             return;
           }
           if (liveMm > 0) {
@@ -1631,6 +2340,35 @@ module SInLaserPlugin
           } else {
             setSuStatus('ĐANG CHỜ SỐ ĐO LIVE TỪ THƯỚC...');
           }
+          returnFocusToSketchUp(45);
+        }
+        function createNewDrawing() {
+          sendCmd('clear');
+          currentMm = 0;
+          lastSeq = 0;
+          document.getElementById('valMm').textContent = '--- mm';
+          document.getElementById('valM').textContent = '0.000 M  |  0.0 CM  ·  HỒ SƠ MỚI';
+          sketchup.new_survey_file();
+        }
+        function startDraft(kind) {
+          sketchup.start_draft_tool(kind);
+          returnFocusToSketchUp(45);
+        }
+        function triggerFlipAnchor() {
+          sketchup.flip_edge_anchor();
+          returnFocusToSketchUp(45);
+        }
+        function triggerApplyDim() {
+          sketchup.apply_dim_defaults();
+          returnFocusToSketchUp(45);
+        }
+        function triggerCloseFace() {
+          sketchup.close_face();
+          returnFocusToSketchUp(45);
+        }
+        function triggerResetOrigin() {
+          sketchup.reset_origin();
+          returnFocusToSketchUp(45);
         }
         function pushCfg() {
           const effAutoType = !!(state.autoType && !(state.draftEdgeMode && selectedEdgeInfo.hasEdge));
@@ -1663,24 +2401,36 @@ module SInLaserPlugin
           document.getElementById('scanBox').style.display = 'none';
           sendCmd('reconnect', { mac });
         }
+        function highlightActiveAxis(ax) {
+          const map = { '+x':'btnAxisPosX', '-x':'btnAxisNegX', '+y':'btnAxisPosY', '-y':'btnAxisNegY', '+z':'btnAxisPosZ', '-z':'btnAxisNegZ' };
+          Object.keys(map).forEach(k => {
+            const el = document.getElementById(map[k]);
+            if (el) el.classList.toggle('dir-active', k === ax);
+          });
+        }
         function drawAxis(ax) {
           lastAxis = ax;
+          highlightActiveAxis(ax);
           if (currentMm > 0) sketchup.draw_axis(currentMm, ax, state.draftAutoDim);
-          else setSuStatus('NO MEASUREMENT VALUE');
+          else setSuStatus('ĐÃ CHỌN HƯỚNG [' + ax.toUpperCase() + '] — HÃY ĐO SỐ ĐO');
+          returnFocusToSketchUp(45);
         }
         function drawWall() {
-          if (currentMm <= 0) { setSuStatus('NO WALL LENGTH'); return; }
+          if (currentMm <= 0) { setSuStatus('NO WALL LENGTH'); returnFocusToSketchUp(45); return; }
           const t = parseInt(document.getElementById('wallThick').value, 10) || 110;
           const h = parseInt(document.getElementById('wallHeight').value, 10) || 3000;
           sketchup.draw_wall(currentMm, lastAxis, t, h);
+          returnFocusToSketchUp(45);
         }
         function drawRectLast2() {
           if (recent.length >= 2) sketchup.draw_rect(recent[recent.length-2].mm, recent[recent.length-1].mm);
           else setSuStatus('NEED 2 MEASUREMENTS');
+          returnFocusToSketchUp(45);
         }
         function doPushPull() {
           if (currentMm > 0) sketchup.pushpull(currentMm);
           else setSuStatus('NO VALUE FOR PUSH/PULL');
+          returnFocusToSketchUp(45);
         }
         function typeVal(mm, ev) {
           if (ev) ev.stopPropagation();
@@ -1815,27 +2565,24 @@ module SInLaserPlugin
 
             const btnSingle = document.getElementById('btnSingle');
             btnSingle.disabled = isSingleBusy || !d.ble_connected;
-            btnSingle.textContent = isSingleBusy ? 'ĐANG ĐO 1 PHÁT...' : 'ĐO 1 PHÁT · TỰ TẮT';
+            btnSingle.querySelector('.btn-txt').textContent = isSingleBusy ? 'ĐANG ĐO 1 PHÁT...' : 'ĐO 1 PHÁT · TỰ TẮT';
 
-            const btnLaser = document.getElementById('btnLaser');
-            btnLaser.disabled = !d.ble_connected;
-            if (isContinuous || d.laser_on) {
-              btnLaser.textContent = 'TẮT LASER';
-              btnLaser.classList.add('active');
-            } else {
-              btnLaser.textContent = 'BẬT TIA NGẮM';
-              btnLaser.classList.remove('active');
-            }
+            const btnLaserOn = document.getElementById('btnLaserOn');
+            btnLaserOn.disabled = !d.ble_connected;
+            btnLaserOn.classList.toggle('active', !!(d.laser_on && !isContinuous));
+
+            const btnLaserOff = document.getElementById('btnLaserOff');
+            btnLaserOff.disabled = !d.ble_connected;
 
             const btnCont = document.getElementById('btnCont');
             btnCont.disabled = !d.ble_connected || isSingleBusy;
-            btnCont.textContent = isContinuous ? '■ DỪNG LIÊN TIẾP' : 'ĐO LIÊN TIẾP';
+            btnCont.querySelector('.btn-txt').textContent = isContinuous ? '■ DỪNG LIÊN TIẾP' : 'ĐO LIÊN TIẾP';
             btnCont.classList.toggle('laser-btn', isContinuous);
             btnCont.classList.toggle('active', false);
 
             const btnTake = document.getElementById('btnTake');
             btnTake.disabled = !(isContinuous && liveMm > 0);
-            btnTake.textContent = (isContinuous && liveMm > 0) ? ('LẤY ' + liveMm + ' MM') : 'LẤY SỐ ĐO';
+            btnTake.querySelector('.btn-txt').textContent = (isContinuous && liveMm > 0) ? ('LẤY ' + liveMm + ' MM') : 'LẤY SỐ ĐO';
 
             const valEl = document.getElementById('valMm');
             if (isContinuous) {
@@ -1872,11 +2619,26 @@ module SInLaserPlugin
               unit = d.config.unit || 'mm';
               mode = d.config.mode || 'single';
               if (d.config.github_repo) document.getElementById('ghRepoInput').value = d.config.github_repo;
+              if (d.config.shortcuts && typeof d.config.shortcuts === 'object') {
+                shortcuts = Object.assign({}, DEFAULT_SHORTCUTS, d.config.shortcuts);
+              }
+              shortcutsEnabled = d.config.shortcuts_enabled !== false;
+              updateKeycapBadges();
               ['mm','cm','m'].forEach(k => document.getElementById('u_'+k).classList.toggle('active', k===unit));
               document.getElementById('m_single').classList.toggle('active', mode==='single');
               document.getElementById('m_rect').classList.toggle('active', mode==='rect');
               renderBrackets();
               if (!autoCheckedUpd) { autoCheckedUpd = true; setTimeout(() => checkGitHubUpdate(true), 1200); }
+            }
+
+            // Fallback hotkey catch if SSE was momentarily reconnecting
+            if (d.last_hotkey && d.last_hotkey.seq && d.last_hotkey.seq > lastHotkeySeq) {
+              if ((Date.now() / 1000) - (d.last_hotkey.ts || 0) < 1.5) {
+                handleIncomingHotkeyEvent(d.last_hotkey);
+                setTimeout(() => syncButtonPressEffect(d.last_hotkey.action, 'up', d.last_hotkey.key), 220);
+              } else {
+                lastHotkeySeq = d.last_hotkey.seq;
+              }
             }
 
             if (d.plan_seq && d.plan_seq !== lastPlanSeq) {
@@ -1933,6 +2695,8 @@ module SInLaserPlugin
           }
         }
         renderBrackets();
+        updateKeycapBadges();
+        connectHotkeyStream();
         try { sketchup.sync_edge_selection(); } catch (e) {}
         async function pollLoop() {
           await poll();
