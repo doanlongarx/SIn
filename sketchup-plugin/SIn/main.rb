@@ -1,4 +1,4 @@
-# SIn v4.2.0 — All-in-One SketchUp 2025 Plugin (Project-Based Backup & Bidirectional Android Sync + Global Shortcuts + Locked NF-274S Engine)
+# SIn v4.2.1 — All-in-One SketchUp 2025 Plugin (Project-Based Backup & Bidirectional Android Sync + Global Shortcuts + Locked NF-274S Engine)
 require 'sketchup.rb'
 require 'json'
 require 'socket'
@@ -1149,7 +1149,7 @@ module SInLaserPlugin
   end
 
   def self.build_html
-    <<~HTML
+    <<~'HTML'
       <!DOCTYPE html>
       <html>
       <head>
@@ -1801,7 +1801,7 @@ module SInLaserPlugin
             <span class="sec-title">GitHub OTA Update</span>
           </div>
           <div class="flex" style="margin-bottom:6px;">
-            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.2.0</span>
+            <span class="mono" style="font-size:11px;font-weight:700;">VER: v4.2.1</span>
             <button class="xs active" onclick="checkGitHubUpdate(false)">KIỂM TRA UPDATE</button>
           </div>
           <div class="flex" style="margin-bottom:6px;">
@@ -1814,8 +1814,26 @@ module SInLaserPlugin
         </div>
 
         <div class="footer mono">
-          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.2.0</span>
-          <span id="updBadge" style="cursor:pointer;" onclick="openTab(4)">SIn. v4.2.0</span>
+          <span id="logFooter" style="max-width:270px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">SIn-4.2.1</span>
+          <span id="updBadge" style="cursor:pointer;" onclick="openTab(4)">SIn. v4.2.1</span>
+        </div>
+
+        <!-- NON-BLOCKING INLINE PROJECT ACTION MODAL (Rename / Confirm Delete) -->
+        <div id="projModalOverlay" class="modal-overlay" onclick="if(event.target===this) closeProjModal()">
+          <div class="modal-panel" style="max-height:220px;margin:auto;">
+            <div class="modal-head">
+              <span id="projModalTitle" class="mono" style="font-weight:700;font-size:11.5px;">XÁC NHẬN</span>
+              <button class="xs" onclick="closeProjModal()">✕</button>
+            </div>
+            <div class="modal-body" style="padding:10px 12px;">
+              <div id="projModalMsg" class="mono" style="font-size:11px;line-height:1.5;margin-bottom:8px;"></div>
+              <input type="text" id="projModalInput" style="width:100%;display:none;" onkeydown="if(event.key==='Enter') submitProjModal(); else if(event.key==='Escape') closeProjModal();">
+            </div>
+            <div class="modal-foot">
+              <button class="xs" onclick="closeProjModal()">HỦY</button>
+              <button id="projModalOk" class="xs active" onclick="submitProjModal()">XÁC NHẬN</button>
+            </div>
+          </div>
         </div>
 
         <!-- FLOATING SYNCHRONIZED KEYBOARD PRESS HUD -->
@@ -1972,7 +1990,9 @@ module SInLaserPlugin
         }
 
         function isSettingsOpen() {
-          return document.getElementById('settingsOverlay').classList.contains('open');
+          const s1 = document.getElementById('settingsOverlay');
+          const s2 = document.getElementById('projModalOverlay');
+          return !!(s1 && s1.classList.contains('open')) || !!(s2 && s2.classList.contains('open'));
         }
 
         function isEditingText() {
@@ -1982,19 +2002,23 @@ module SInLaserPlugin
           return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
         }
 
-        function returnFocusToSketchUp(delayMs) {
+        let pointerInsideDialog = true;
+        function returnFocusToSketchUp(delayMs, onlyWhenOutside) {
           if (isSettingsOpen() || isEditingText()) return;
           setTimeout(() => {
             if (isSettingsOpen() || isEditingText()) return;
+            if (onlyWhenOutside && pointerInsideDialog) return;
             try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (e) {}
             try { sketchup.focus_viewport(); } catch (e) {}
-          }, delayMs || 35);
+          }, delayMs || 40);
         }
 
         // Auto-return focus to SketchUp viewport when pointer glides off SIn panel -> 1st click on any line turns BLUE immediately!
+        document.addEventListener('mouseenter', () => { pointerInsideDialog = true; });
         document.addEventListener('mouseleave', () => {
+          pointerInsideDialog = false;
           if (!isSettingsOpen() && !isEditingText()) {
-            returnFocusToSketchUp(10);
+            returnFocusToSketchUp(30, true);
           }
         });
         document.addEventListener('focusin', (e) => {
@@ -2348,23 +2372,59 @@ module SInLaserPlugin
           reloadProjects(false);
         }
 
-        async function renameProjectPc(id, oldName) {
-          const nn = prompt('Đổi tên dự án:', oldName);
-          if (!nn || !nn.trim()) return;
-          await fetch(API + '/api/projects/update', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, name: nn.trim() })
-          });
-          reloadProjects(false);
+        let projModalCallback = null;
+        function openProjModal(title, msg, opts, onConfirm) {
+          projModalCallback = onConfirm;
+          document.getElementById('projModalTitle').textContent = title;
+          document.getElementById('projModalMsg').textContent = msg;
+          const inp = document.getElementById('projModalInput');
+          const okBtn = document.getElementById('projModalOk');
+          okBtn.textContent = (opts && opts.okLabel) || 'XÁC NHẬN';
+          okBtn.className = 'xs ' + ((opts && opts.danger) ? 'laser-btn' : 'active');
+          if (opts && opts.withInput) {
+            inp.style.display = 'block';
+            inp.value = opts.defaultValue || '';
+          } else {
+            inp.style.display = 'none';
+            inp.value = '';
+          }
+          document.getElementById('projModalOverlay').classList.add('open');
+          setShortcutPause(true);
+          if (opts && opts.withInput) setTimeout(() => { inp.focus(); inp.select(); }, 25);
+        }
+        function closeProjModal() {
+          projModalCallback = null;
+          document.getElementById('projModalOverlay').classList.remove('open');
+          setShortcutPause(false);
+        }
+        async function submitProjModal() {
+          const cb = projModalCallback;
+          const val = document.getElementById('projModalInput').value;
+          closeProjModal();
+          if (cb) await cb(val);
         }
 
-        async function deleteProjectPc(id, name) {
-          if (!confirm('Xóa dự án "' + name + '" và toàn bộ bản vẽ không khóa bên trong?')) return;
-          const r = await fetch(API + '/api/projects/delete', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+        function renameProjectPc(id, oldName) {
+          openProjModal('ĐỔI TÊN DỰ ÁN', 'Nhập tên mới cho dự án:', { withInput: true, defaultValue: oldName, okLabel: 'LƯU' }, async (nn) => {
+            if (!nn || !nn.trim()) return;
+            await fetch(API + '/api/projects/update', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, name: nn.trim() })
+            });
+            setSuStatus('✓ ĐÃ ĐỔI TÊN DỰ ÁN: ' + nn.trim());
+            reloadProjects(false);
           });
-          const d = await r.json();
-          if (!d.ok) alert(d.error || 'Không thể xóa dự án đang khóa!');
-          reloadProjects(false);
+        }
+
+        function deleteProjectPc(id, name) {
+          openProjModal('XÓA DỰ ÁN?', 'Xóa dự án "' + name + '" cùng toàn bộ bản vẽ bên trong (và đồng bộ sang Android)?', { danger: true, okLabel: 'XÓA DỰ ÁN' }, async () => {
+            const r = await fetch(API + '/api/projects/delete', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+            });
+            const d = await r.json();
+            if (!d.ok) setSuStatus('🔒 ' + (d.error || 'KHÔNG THỂ XÓA DỰ ÁN ĐANG KHÓA!'));
+            else setSuStatus('✓ ĐÃ XÓA DỰ ÁN: ' + name);
+            reloadProjects(false);
+          });
         }
 
         async function toggleDrawingLockPc(id, locked) {
@@ -2375,14 +2435,16 @@ module SInLaserPlugin
           reloadProjects(false);
         }
 
-        async function deleteDrawingPc(id, name) {
-          if (!confirm('Xóa bản vẽ "' + name + '"?')) return;
-          const r = await fetch(API + '/api/drawings/delete', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+        function deleteDrawingPc(id, name) {
+          openProjModal('XÓA BẢN VẼ LẺ?', 'Xóa bản vẽ "' + name + '" khỏi dự án?', { danger: true, okLabel: 'XÓA' }, async () => {
+            const r = await fetch(API + '/api/drawings/delete', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+            });
+            const d = await r.json();
+            if (!d.ok) setSuStatus('🔒 ' + (d.error || 'BẢN VẼ ĐANG KHÓA!'));
+            else setSuStatus('✓ ĐÃ XÓA BẢN VẼ: ' + name);
+            reloadProjects(false);
           });
-          const d = await r.json();
-          if (!d.ok) alert(d.error || 'Bản vẽ đang khóa!');
-          reloadProjects(false);
         }
 
         async function openDrawingInSu(id, mode) {
@@ -2716,7 +2778,7 @@ module SInLaserPlugin
             }
             if (d.has_update && d.download_url) {
               pendingDownloadUrl = d.download_url;
-              st.textContent = '[NEW] v' + d.latest_version + ' (' + d.asset_name + ')' + (d.notes ? '\\n' + d.notes.slice(0, 220) : '');
+              st.textContent = '[NEW] v' + d.latest_version + ' (' + d.asset_name + ')' + (d.notes ? '\n' + d.notes.slice(0, 220) : '');
               document.getElementById('btnDoUpdate').textContent = 'TẢI & CÀI ĐẶT v' + d.latest_version;
               box.style.display = 'block';
               const badge = document.getElementById('updBadge');

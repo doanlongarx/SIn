@@ -2,7 +2,7 @@
 
 Bộ ứng dụng đo hiện trạng kiến trúc trực tiếp bằng thước laser Bluetooth **NOYAFA NF-274S / NF-273L**, đồng bộ hai chiều giữa **SketchUp 2025 (All-in-One Plugin)** và **Android** theo phong cách giao diện **Swiss Micrographics** (3 chế độ: Trắng · Darkmode · Bảng xanh kỹ thuật).
 
-## Tính năng chính (`v4.2.0`)
+## Tính năng chính (`v4.2.1`)
 
 ### 1. Điều khiển thước laser NF-274S (BLE GATT `FFF0 / FFF6 / FFF7`)
 - **Đo 1 phát · tự tắt (`AA 55 83 00 0D 71`)**: 1 lần bấm cho duy nhất 1 số đo và tự tắt tia laser, có khóa chống bấm đúp và nút **Bật tia ngắm / Tắt laser** riêng.
@@ -31,5 +31,5 @@ Bộ ứng dụng đo hiện trạng kiến trúc trực tiếp bằng thước 
 
 ## Tải bản cài đặt
 Tải file mới nhất tại trang **[GitHub Releases](https://github.com/doanlongarx/SIn/releases/latest)**:
-- **SketchUp 2025**: `SIn_SketchUp_v4.2.0.rbz` (*Extensions → Extension Manager → Install Extension*)
+- **SketchUp 2025**: `SIn_SketchUp_v4.2.1.rbz` (*Extensions → Extension Manager → Install Extension*)
 - **Android**: `SIn-Android-v4.2.0.apk`

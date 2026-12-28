@@ -37,7 +37,7 @@ from sketchup_injector import (
 )
 
 APP_NAME = "SIn"
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.2.1"
 DEFAULT_GITHUB_REPO = "doanlongarx/SIn"
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SInLaser")
